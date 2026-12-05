@@ -135,6 +135,9 @@ struct Windows {
     output_reader: Option<StepReader>,
     /// The rows of the current window that the output reader must still read.
     output_rows: VecDeque<Range<usize>>,
+    /// The first rows of `output_rows`, removed from it: the rows that the
+    /// output reader reads next. The decoder waits on their pages.
+    step_rows: Vec<Range<usize>>,
     /// How the output reader passes the rows between `output_rows`.
     output_gaps: Gaps,
     /// The rows that the output reader read and did not return yet.
@@ -157,6 +160,7 @@ impl Windows {
             predicate_readers: (0..num_predicates).map(|_| None).collect(),
             output_reader: None,
             output_rows: VecDeque::new(),
+            step_rows: vec![],
             output_gaps: Gaps::Skip,
             pending_rows: 0,
             released_before: 0,
@@ -973,7 +977,6 @@ impl RowGroupReaderBuilder {
                     ));
                 }
 
-                let fetch = self.stages.fetch(Stage::Projection);
                 if let Some(mut windows) = windows {
                     // The rows of the window that pass the predicates, the
                     // offset and the limit
@@ -988,28 +991,18 @@ impl RowGroupReaderBuilder {
                         None => Gaps::Skip,
                     };
                     windows.output_rows = rows.into();
-                    let data_request = DataRequestBuilder::new(
-                        row_group_idx,
-                        row_count,
-                        self.batch_size,
-                        &self.metadata,
-                        fetch.projection,
-                    )
-                    .with_selection(plan_builder.selection())
-                    .with_cache_projection(fetch.cache_projection)
-                    .build();
-                    return Ok(NextState::again(RowGroupDecoderState::WaitingOnData {
-                        row_group_info: RowGroupInfo {
+                    return self.next_output_step(
+                        RowGroupInfo {
                             row_group_idx,
                             row_count,
                             plan_builder,
                             budget: remaining_budget,
                             windows: Some(windows),
                         },
-                        data_request,
                         cache_info,
-                    }));
+                    );
                 }
+                let fetch = self.stages.fetch(Stage::Projection);
                 let data_request = DataRequestBuilder::new(
                     row_group_idx,
                     row_count,
@@ -1348,8 +1341,52 @@ impl RowGroupReaderBuilder {
         })
     }
 
-    /// Read the output rows of the current window, or return the pages that
-    /// they need. Returns a batch when `batch_size` rows are ready.
+    /// Take the next rows of the current window that the output reader
+    /// reads, and wait on their pages. If the output reader read all rows of
+    /// the window, start the next window.
+    fn next_output_step(
+        &self,
+        mut row_group_info: RowGroupInfo,
+        cache_info: Option<CacheInfo>,
+    ) -> Result<NextState, ParquetError> {
+        let (row_group_idx, row_count) = (row_group_info.row_group_idx, row_group_info.row_count);
+        let Some(windows) = row_group_info.windows.as_mut() else {
+            return Err(general_err!("Internal Error: window state missing"));
+        };
+        if windows.output_rows.is_empty() {
+            // The window did not fill a batch
+            return Ok(NextState::again(RowGroupDecoderState::Start {
+                row_group_info,
+            }));
+        }
+        // The request holds the pages of all output rows of the window. The
+        // decoder keeps the pages that an earlier step requested.
+        let requested = ranges_to_selection(windows.output_rows.make_contiguous(), row_count);
+        windows.step_rows = take_rows(
+            &mut windows.output_rows,
+            self.batch_size - windows.pending_rows,
+        );
+        let fetch = self.stages.fetch(Stage::Projection);
+        let data_request = DataRequestBuilder::new(
+            row_group_idx,
+            row_count,
+            self.batch_size,
+            &self.metadata,
+            fetch.projection,
+        )
+        .with_selection(Some(&requested))
+        .with_cache_projection(fetch.cache_projection)
+        .build();
+        Ok(NextState::again(RowGroupDecoderState::WaitingOnData {
+            row_group_info,
+            data_request,
+            cache_info,
+        }))
+    }
+
+    /// Read the rows of the current output step, or return the pages that
+    /// they need. Returns a batch when `batch_size` rows are ready. See
+    /// [`Self::next_output_step`].
     // `&mut`: the method changes the shared buffers.
     #[expect(clippy::needless_pass_by_ref_mut)]
     fn read_window_output(
@@ -1390,14 +1427,9 @@ impl RowGroupReaderBuilder {
             }
         };
 
-        if windows.pending_rows < self.batch_size {
-            let rows = take_rows(
-                &mut windows.output_rows,
-                self.batch_size - windows.pending_rows,
-            );
-            output.read_rows(&rows, &windows.output_gaps)?;
-            windows.pending_rows += rows.iter().map(|r| r.end - r.start).sum::<usize>();
-        }
+        let rows = std::mem::take(&mut windows.step_rows);
+        output.read_rows(&rows, &windows.output_gaps)?;
+        windows.pending_rows += rows.iter().map(|r| r.end - r.start).sum::<usize>();
         if windows.output_rows.is_empty()
             && let Some(next) = windows.remaining.front()
         {
@@ -1405,19 +1437,17 @@ impl RowGroupReaderBuilder {
             self.release_passed_pages(row_group_idx, next.start, &mut windows.released_before);
         }
         if windows.pending_rows < self.batch_size {
-            // The window did not fill a batch
-            return Ok(NextState::again(RowGroupDecoderState::Start {
-                row_group_info,
-            }));
+            return self.next_output_step(row_group_info, cache_info);
         }
 
         let batch = output.take_batch()?;
         windows.pending_rows = 0;
         if !windows.output_rows.is_empty() {
+            // The next step takes the other rows of the window
             return Ok(NextState::result(
                 RowGroupDecoderState::WaitingOnData {
                     row_group_info,
-                    data_request,
+                    data_request: DataRequest::empty(),
                     cache_info,
                 },
                 RowGroupBuildResult::Batch {

@@ -30,6 +30,15 @@ pub(super) struct DataRequest {
 }
 
 impl DataRequest {
+    /// A request for no data.
+    pub(super) fn empty() -> Self {
+        Self {
+            column_chunks: vec![],
+            ranges: vec![],
+            page_start_offsets: None,
+        }
+    }
+
     /// return what ranges are still needed to satisfy this request. Returns an empty vec
     /// if all ranges are satisfied
     pub fn needed_ranges(&self, buffers: &PushBuffers) -> Vec<Range<u64>> {
