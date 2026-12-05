@@ -42,6 +42,7 @@ mod parquet_testing;
 mod partial_offset_index;
 #[cfg(feature = "async")]
 mod predicate_cache;
+mod push_decoder_batch_bytes;
 mod push_decoder_equivalence;
 mod push_decoder_incremental;
 mod row_filter;

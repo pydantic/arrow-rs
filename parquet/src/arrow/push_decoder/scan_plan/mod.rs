@@ -5,12 +5,14 @@
 //! [`ScanPlan`]: the byte ranges that a push decoder may still read.
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
 use std::iter::FusedIterator;
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::reader_builder::StageSchedule;
+use super::reader_builder::{
+    StageSchedule, selection_to_ranges, take_window, window_cache_projection,
+};
 use crate::arrow::arrow_reader::{ReadPlanBuilder, RowSelection};
 use crate::arrow::in_memory_row_group::{
     ColumnFetch, column_selection, columns_to_fetch, dictionary_range, page_range,
@@ -138,7 +140,9 @@ pub(crate) use super::reader_builder::Stage as ScanStage;
 ///     predicates and decodes the output one window of `batch_size` rows at
 ///     a time. The plan lists the ranges of each window in the same order:
 ///     the predicate columns of the window, then its output columns. A range
-///     is in the first window that reads it. A row group that
+///     is in the first window that reads it. With
+///     [`ParquetPushDecoderBuilder::with_max_batch_bytes`], a window can
+///     have fewer rows, and the plan uses the same windows. A row group that
 ///     [`ParquetPushDecoder::try_next_reader`] reads has the order of
 ///     [`RequestGranularity::RowGroup`].
 ///
@@ -252,6 +256,7 @@ pub(crate) use super::reader_builder::Stage as ScanStage;
 /// [`ParquetPushDecoder::try_decode`]: super::ParquetPushDecoder::try_decode
 /// [`ParquetPushDecoder::push_ranges`]: super::ParquetPushDecoder::push_ranges
 /// [`ParquetPushDecoderBuilder::build`]: super::ParquetPushDecoderBuilder::build
+/// [`ParquetPushDecoderBuilder::with_max_batch_bytes`]: super::ParquetPushDecoderBuilder::with_max_batch_bytes
 #[derive(Debug, Clone)]
 pub struct ScanPlan {
     /// `None` for an empty plan, for example of a finished decoder.
@@ -296,6 +301,8 @@ struct StageColumns {
     /// The decoder reads the row groups that it has not started one window
     /// of `batch_size` rows at a time.
     windowed: bool,
+    /// The byte limit of a window, if any.
+    max_batch_bytes: Option<u64>,
 }
 
 /// Builds a [`ScanPlan`] from a decoder's row-group frontier and the columns
@@ -312,12 +319,13 @@ impl ScanPlanBuilder {
     /// Plan the row groups in `frontier`, decoding in batches of
     /// `batch_size` rows with the decoding stages `stages`. `windowed`: the
     /// decoder reads these row groups one window of `batch_size` rows at a
-    /// time.
+    /// time. `max_batch_bytes`: the byte limit of a window, if any.
     pub(crate) fn new(
         frontier: RowGroupFrontier,
         batch_size: usize,
         stages: Arc<StageSchedule>,
         windowed: bool,
+        max_batch_bytes: Option<u64>,
     ) -> Self {
         Self {
             frontier,
@@ -327,6 +335,7 @@ impl ScanPlanBuilder {
                 batch_size,
                 stages,
                 windowed,
+                max_batch_bytes,
             },
         }
     }
@@ -430,7 +439,11 @@ impl Planner {
         // Predicate columns that are cached for the output are fetched with the
         // selection expanded to batch boundaries. See `fetch_ranges`.
         let stages = &self.columns.stages;
-        let expanded_selection = match (&selection, stages.cache_projection()) {
+        let cache_projection = match windowed {
+            true => window_cache_projection(stages, row_group, self.columns.max_batch_bytes),
+            false => stages.cache_projection(),
+        };
+        let expanded_selection = match (&selection, cache_projection) {
             (Some(selection), Some(_)) => {
                 Some(selection.expand_to_batch_boundaries(self.columns.batch_size, row_count))
             }
@@ -456,6 +469,44 @@ impl Planner {
         // the capacity that a narrow projection does not use.
         cursors.shrink_to_fit();
 
+        let use_cache = cache_projection.is_some();
+        let windows = match (windowed, self.columns.max_batch_bytes) {
+            (false, _) => Windows::None,
+            // Without predicates, the plan has one stage and orders it by
+            // row. The windows do not change this order.
+            (true, Some(max_batch_bytes)) if filtered => {
+                let locations = |column_idx| {
+                    let offset_index = page_index.as_ref()?.offset_index(row_group_idx, column_idx);
+                    Some(offset_index?.page_locations().as_slice())
+                };
+                let mut remaining: VecDeque<Range<usize>> = match &selection {
+                    Some(selection) => selection_to_ranges(selection).into(),
+                    None => std::iter::once(0..row_count).collect(),
+                };
+                let mut ends = vec![];
+                let mut end = 0;
+                while remaining.front().is_some_and(|range| !range.is_empty()) {
+                    let predicate_columns = (0..num_columns)
+                        .filter(|column_idx| stages.predicate_reads(*column_idx))
+                        .filter_map(locations);
+                    let window = take_window(
+                        &mut remaining,
+                        row_count,
+                        self.columns.batch_size,
+                        Some(max_batch_bytes),
+                        predicate_columns,
+                    );
+                    if window.is_empty() {
+                        // A batch size of 0, which the decoder rejects
+                        break;
+                    }
+                    end += window.iter().map(|r| (r.end - r.start) as u64).sum::<u64>();
+                    ends.push(end);
+                }
+                Windows::Ends(ends)
+            }
+            (true, _) => Windows::Rows(self.columns.batch_size as u64),
+        };
         let row_group = RowGroupContext {
             row_group_idx,
             row_count,
@@ -463,7 +514,8 @@ impl Planner {
             rows,
             selection,
             expanded_selection,
-            window_rows: windowed.then_some(self.columns.batch_size as u64),
+            use_cache,
+            windows,
             stages: Arc::clone(&self.columns.stages),
             metadata: Arc::clone(metadata),
             page_index,
@@ -545,15 +597,29 @@ struct RowGroupContext {
     /// The selection expanded to batch boundaries, for cached predicate
     /// columns.
     expanded_selection: Option<RowSelection>,
-    /// The planned rows of one window, if the decoder reads the row group
-    /// one window at a time. See [`RangeKey`].
-    window_rows: Option<u64>,
+    /// The decoder fetches the cached predicate columns with
+    /// `expanded_selection`.
+    use_cache: bool,
+    /// The windows of the row group. See [`RangeKey`].
+    windows: Windows,
     /// What each decoding stage fetches.
     stages: Arc<StageSchedule>,
     /// The file metadata, for the byte ranges of the column chunks.
     metadata: Arc<ParquetMetaData>,
     /// The file's page index, if it has offset indexes.
     page_index: Option<Arc<dyn PageIndexProvider>>,
+}
+
+/// The windows in which the decoder reads a row group.
+#[derive(Debug, Clone)]
+enum Windows {
+    /// The decoder reads the row group in one step.
+    None,
+    /// Each window has this many planned rows.
+    Rows(u64),
+    /// The end of each window, in planned rows of the row group. A byte limit
+    /// gives windows of different lengths. See [`take_window`].
+    Ends(Vec<u64>),
 }
 
 /// How the heap orders the next ranges of different column chunks: by first
@@ -570,7 +636,9 @@ type RangeOrder = (u64, Reverse<u64>, u64);
 /// the window is 0, so all ranges of a stage come before the next stage.
 /// With windows, the decoder runs all stages for the first `batch_size`
 /// planned rows of the row group, then for the next `batch_size` rows, and
-/// so on. The window of a range is the window of its first row:
+/// so on. With a byte limit and predicates, the windows have different
+/// lengths (see [`Windows::Ends`]). The window of a range is the window of
+/// its first row:
 ///
 /// ```text
 /// batch_size = 100, predicate on `a`, output `c`
@@ -702,9 +770,11 @@ impl RowGroupRanges {
 impl RowGroupContext {
     /// The [`RangeKey`] of a range that `stage` reads, ordered by `order`.
     fn key(&self, stage: ScanStage, order: RangeOrder) -> RangeKey {
-        let window = match self.window_rows {
-            Some(window_rows) => (order.0 - self.first_row) / window_rows,
-            None => 0,
+        let row = order.0 - self.first_row;
+        let window = match &self.windows {
+            Windows::None => 0,
+            Windows::Rows(window_rows) => row / window_rows,
+            Windows::Ends(ends) => ends.partition_point(|end| *end <= row) as u64,
         };
         (window, stage, order)
     }
@@ -773,7 +843,10 @@ impl RowGroupContext {
         let fetch_selection = column_selection(
             self.selection.as_ref(),
             self.expanded_selection.as_ref(),
-            self.stages.fetch(stage).cache_projection,
+            self.stages
+                .fetch(stage)
+                .cache_projection
+                .filter(|_| self.use_cache),
             column_idx,
         );
         let all_locations = self.locations(column_idx);

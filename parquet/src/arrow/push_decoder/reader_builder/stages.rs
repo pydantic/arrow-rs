@@ -66,6 +66,13 @@ impl StageSchedule {
         self.cache_projection.as_ref()
     }
 
+    /// Returns true if a predicate reads the leaf column `column_idx`.
+    pub(crate) fn predicate_reads(&self, column_idx: usize) -> bool {
+        self.predicate_projections
+            .iter()
+            .any(|projection| projection.leaf_included(column_idx))
+    }
+
     /// Every stage, in decoding order, with what it fetches.
     pub(crate) fn stages(&self) -> impl Iterator<Item = (Stage, StageFetch<'_>)> + '_ {
         (0..self.predicate_projections.len())

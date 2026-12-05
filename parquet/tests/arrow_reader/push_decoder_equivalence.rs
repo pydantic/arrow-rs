@@ -344,6 +344,8 @@ pub(super) struct Scan {
     pub(super) predicates: Vec<PredicateSpec>,
     pub(super) policy: Option<RowSelectionPolicy>,
     pub(super) max_predicate_cache_size: Option<usize>,
+    /// The byte limit of a batch of [`Scan::batch_decoder`].
+    pub(super) max_batch_bytes: Option<u64>,
 }
 
 impl Scan {
@@ -373,12 +375,16 @@ impl Scan {
         self.builder().build().unwrap()
     }
 
-    /// A decoder with [`RequestGranularity::Batch`].
+    /// A decoder with [`RequestGranularity::Batch`], and with the byte limit
+    /// of the scan, if any.
     pub(super) fn batch_decoder(&self) -> ParquetPushDecoder {
-        self.builder()
-            .with_request_granularity(RequestGranularity::Batch)
-            .build()
-            .unwrap()
+        let mut builder = self
+            .builder()
+            .with_request_granularity(RequestGranularity::Batch);
+        if let Some(max_batch_bytes) = self.max_batch_bytes {
+            builder = builder.with_max_batch_bytes(max_batch_bytes);
+        }
+        builder.build().unwrap()
     }
 
     /// The batches of the scan from the sync reader.
@@ -433,7 +439,21 @@ fn assert_same_rows(scan: &Scan) -> Decoded {
     );
     // Do not print the batches: proptest runs a failing scan many times to
     // shrink it.
-    assert!(batch_mode == actual, "batch mode differs for {scan:?}");
+    match scan.max_batch_bytes {
+        None => assert!(batch_mode == actual, "batch mode differs for {scan:?}"),
+        // A byte limit gives the same rows in more batches
+        Some(_) => {
+            assert!(
+                batch_mode.iter().all(|batch| batch.num_rows() > 0),
+                "batch mode returned an empty batch for {scan:?}"
+            );
+            assert!(
+                concat_batches(&schema, &batch_mode).unwrap()
+                    == concat_batches(&schema, &actual).unwrap(),
+                "batch mode differs for {scan:?}"
+            );
+        }
+    }
     // Without predicates, both modes read the same bytes. Batch mode asks for
     // them in more and smaller requests.
     if scan.predicates.is_empty() {
@@ -552,7 +572,8 @@ fn predicate_strategy() -> impl Strategy<Value = PredicateSpec> {
 }
 
 /// A scan with batch size, projection, row groups, row selection, selection
-/// policy, predicates, predicate cache size, offset and limit at random.
+/// policy, predicates, predicate cache size, offset, limit and byte limit of
+/// a batch at random.
 fn scan_strategy(heterogeneous: bool) -> impl Strategy<Value = Scan> {
     let row_group_rows = match heterogeneous {
         true => HETEROGENEOUS_ROW_GROUP_ROWS,
@@ -594,6 +615,8 @@ fn scan_strategy(heterogeneous: bool) -> impl Strategy<Value = Scan> {
                     Some(RowSelectionPolicy::Mask),
                 ]),
                 select(vec![None, Some(0), Some(1)]),
+                // No limit, the smallest limit, and limits of some pages
+                select(vec![None, None, Some(0), Some(150), Some(600), Some(3000)]),
             )
         })
         .prop_map(
@@ -608,6 +631,7 @@ fn scan_strategy(heterogeneous: bool) -> impl Strategy<Value = Scan> {
                 predicates,
                 policy,
                 max_predicate_cache_size,
+                max_batch_bytes,
             )| Scan {
                 heterogeneous,
                 page_index_off,
@@ -620,6 +644,7 @@ fn scan_strategy(heterogeneous: bool) -> impl Strategy<Value = Scan> {
                 predicates,
                 policy,
                 max_predicate_cache_size,
+                max_batch_bytes,
             },
         )
 }
