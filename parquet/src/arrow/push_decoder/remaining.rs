@@ -196,6 +196,7 @@ impl RemainingRowGroups {
     }
 
     /// The row group of the last reader that [`Self::try_next_reader`]
+    /// returned, of the last batch that [`Self::try_next_batch_incremental`]
     /// returned, or of the row group that the reader builder fetches.
     pub fn current_row_group(&self) -> Option<usize> {
         self.current_row_group
@@ -240,6 +241,10 @@ impl RemainingRowGroups {
             if !self.row_group_reader_builder.has_active_row_group() {
                 match self.frontier.next_readable_row_group()? {
                     Some(next_row_group) => {
+                        // One call can finish a row group without a batch
+                        // and start the next one. The batch or the request
+                        // that the call returns is then of the new row group.
+                        self.current_row_group = Some(next_row_group.row_group_idx);
                         self.active_row_group = Some(next_row_group.clone());
                         let NextRowGroup {
                             row_group_idx,
@@ -254,7 +259,10 @@ impl RemainingRowGroups {
                             budget,
                         )?;
                     }
-                    None => return Ok(DecodeResult::Finished),
+                    None => {
+                        self.current_row_group = None;
+                        return Ok(DecodeResult::Finished);
+                    }
                 }
             }
 
