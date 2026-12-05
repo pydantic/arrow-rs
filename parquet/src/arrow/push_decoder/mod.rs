@@ -802,6 +802,7 @@ impl ParquetPushDecoder {
     /// | [`Self::try_next_reader`] returned `NeedsData` | The row group whose bytes the decoder requested |
     /// | [`Self::try_next_reader`] returned `Data` | The row group of that reader |
     /// | [`Self::try_decode`] drains a row group | That row group |
+    /// | [`Self::try_decode`] with [`RequestGranularity::Batch`] returned a batch or `NeedsData` | The row group of that batch or request |
     /// | No row group was started, or the decoder finished | `None` |
     ///
     /// The decoder skips some queued row groups without a reader, for example
@@ -3694,6 +3695,81 @@ mod test {
         let reader = expect_data(decoder.try_next_reader());
         assert_eq!(drain_reader(reader), TEST_BATCH.slice(0, 200));
         expect_finished(decoder.try_next_reader());
+    }
+
+    /// With [`RequestGranularity::Batch`], one `try_decode` call can finish a
+    /// row group without a batch and start the next row group.
+    /// `active_row_group` names the row group of each returned batch and
+    /// request, and `retain_row_groups` never drops that row group.
+    #[test]
+    fn test_active_row_group_batch_granularity() {
+        let metadata = test_file_parquet_metadata_with_offset_index();
+        let builder = ParquetPushDecoderBuilder::try_new_decoder(Arc::clone(&metadata)).unwrap();
+        let schema_descr = builder.metadata().file_metadata().schema_descr_ptr();
+        // Removes all rows of row group 0
+        let row_filter_a = ArrowPredicateFn::new(
+            ProjectionMask::columns(&schema_descr, ["a"]),
+            |batch: RecordBatch| {
+                let scalar_250 = Int64Array::new_scalar(250);
+                gt(batch.column(0).as_primitive::<Int64Type>(), &scalar_250)
+            },
+        );
+        let mut decoder = builder
+            .with_batch_size(50)
+            .with_request_granularity(RequestGranularity::Batch)
+            .with_row_group_selections(vec![
+                RowGroupSelection::new(0, None),
+                RowGroupSelection::new(1, None),
+                RowGroupSelection::new(0, select(0, 10)),
+            ])
+            .with_row_filter(RowFilter::new(vec![Box::new(row_filter_a)]))
+            .build()
+            .unwrap();
+        let row_group_of = |range: &Range<u64>| {
+            (0..2)
+                .find(|&idx| {
+                    metadata.row_group(idx).columns().iter().any(|column| {
+                        let chunk = column_chunk_range(column);
+                        chunk.start <= range.start && range.end <= chunk.end
+                    })
+                })
+                .unwrap()
+        };
+
+        let mut seen = vec![];
+        let mut batches = vec![];
+        loop {
+            match decoder.try_decode().unwrap() {
+                DecodeResult::NeedsData(ranges) => {
+                    for range in &ranges {
+                        assert_eq!(decoder.active_row_group(), Some(row_group_of(range)));
+                    }
+                    if decoder.active_row_group() == Some(1) && seen.is_empty() {
+                        let dropped = decoder
+                            .retain_row_groups(|row_group| {
+                                seen.push(row_group.row_group_index());
+                                false
+                            })
+                            .unwrap();
+                        assert_eq!(dropped, 1);
+                        assert_eq!(seen, vec![0]);
+                    }
+                    push_ranges_to_decoder(&mut decoder, ranges);
+                }
+                DecodeResult::Data(batch) => {
+                    // The test file has 200 rows per row group, and
+                    // `a` is the row number.
+                    let a = batch.column(0).as_primitive::<Int64Type>();
+                    assert_eq!(decoder.active_row_group(), Some(a.value(0) as usize / 200));
+                    batches.push(batch);
+                }
+                DecodeResult::Finished => break,
+            }
+        }
+        assert_eq!(seen, vec![0]);
+        assert_eq!(decoder.active_row_group(), None);
+        let all_output = concat_batches(&TEST_BATCH.schema(), &batches).unwrap();
+        assert_eq!(all_output, TEST_BATCH.slice(251, 149));
     }
 
     /// `active_row_group` names the row group of each reader, also when the
