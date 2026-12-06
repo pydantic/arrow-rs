@@ -141,7 +141,7 @@ pub(crate) use super::reader_builder::Stage as ScanStage;
 ///     a time. The plan lists the ranges of each window in the same order:
 ///     the predicate columns of the window, then its output columns. A range
 ///     is in the first window that reads it. With
-///     [`ParquetPushDecoderBuilder::with_max_batch_bytes`], a window can
+///     [`ParquetPushDecoderBuilder::with_max_batch_page_bytes`], a window can
 ///     have fewer rows, and the plan uses the same windows. A row group that
 ///     [`ParquetPushDecoder::try_next_reader`] reads has the order of
 ///     [`RequestGranularity::RowGroup`].
@@ -258,7 +258,7 @@ pub(crate) use super::reader_builder::Stage as ScanStage;
 /// [`ParquetPushDecoder::try_decode`]: super::ParquetPushDecoder::try_decode
 /// [`ParquetPushDecoder::push_ranges`]: super::ParquetPushDecoder::push_ranges
 /// [`ParquetPushDecoderBuilder::build`]: super::ParquetPushDecoderBuilder::build
-/// [`ParquetPushDecoderBuilder::with_max_batch_bytes`]: super::ParquetPushDecoderBuilder::with_max_batch_bytes
+/// [`ParquetPushDecoderBuilder::with_max_batch_page_bytes`]: super::ParquetPushDecoderBuilder::with_max_batch_page_bytes
 #[derive(Debug, Clone)]
 pub struct ScanPlan {
     /// `None` for an empty plan, for example of a finished decoder.
@@ -304,7 +304,7 @@ struct StageColumns {
     /// of `batch_size` rows at a time.
     windowed: bool,
     /// The byte limit of a window, if any.
-    max_batch_bytes: Option<u64>,
+    max_batch_page_bytes: Option<u64>,
 }
 
 /// Builds a [`ScanPlan`] from a decoder's row-group frontier and the columns
@@ -321,13 +321,13 @@ impl ScanPlanBuilder {
     /// Plan the row groups in `frontier`, decoding in batches of
     /// `batch_size` rows with the decoding stages `stages`. `windowed`: the
     /// decoder reads these row groups one window of `batch_size` rows at a
-    /// time. `max_batch_bytes`: the byte limit of a window, if any.
+    /// time. `max_batch_page_bytes`: the byte limit of a window, if any.
     pub(crate) fn new(
         frontier: RowGroupFrontier,
         batch_size: usize,
         stages: Arc<StageSchedule>,
         windowed: bool,
-        max_batch_bytes: Option<u64>,
+        max_batch_page_bytes: Option<u64>,
     ) -> Self {
         Self {
             frontier,
@@ -337,7 +337,7 @@ impl ScanPlanBuilder {
                 batch_size,
                 stages,
                 windowed,
-                max_batch_bytes,
+                max_batch_page_bytes,
             },
         }
     }
@@ -442,7 +442,7 @@ impl Planner {
         // selection expanded to batch boundaries. See `fetch_ranges`.
         let stages = &self.columns.stages;
         let cache_projection = match windowed {
-            true => window_cache_projection(stages, row_group, self.columns.max_batch_bytes),
+            true => window_cache_projection(stages, row_group, self.columns.max_batch_page_bytes),
             false => stages.cache_projection(),
         };
         let expanded_selection = match (&selection, cache_projection) {
@@ -472,11 +472,11 @@ impl Planner {
         cursors.shrink_to_fit();
 
         let use_cache = cache_projection.is_some();
-        let windows = match (windowed, self.columns.max_batch_bytes) {
+        let windows = match (windowed, self.columns.max_batch_page_bytes) {
             (false, _) => Windows::None,
             // Without predicates, the plan has one stage and orders it by
             // row. The windows do not change this order.
-            (true, Some(max_batch_bytes)) if filtered => {
+            (true, Some(max_batch_page_bytes)) if filtered => {
                 let locations = |column_idx| {
                     let offset_index = page_index.as_ref()?.offset_index(row_group_idx, column_idx);
                     Some(offset_index?.page_locations().as_slice())
@@ -495,7 +495,7 @@ impl Planner {
                         &mut remaining,
                         row_count,
                         self.columns.batch_size,
-                        Some(max_batch_bytes),
+                        Some(max_batch_page_bytes),
                         predicate_columns,
                     );
                     if window.is_empty() {

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Tests for [`ParquetPushDecoderBuilder::with_max_batch_bytes`]: the byte
+//! Tests for [`ParquetPushDecoderBuilder::with_max_batch_page_bytes`]: the byte
 //! limit of a batch of [`RequestGranularity::Batch`].
 //!
 //! The fuzz tests in [`push_decoder_equivalence`](super::push_decoder_equivalence)
@@ -123,20 +123,20 @@ pub(super) fn len(ranges: &[Range<u64>]) -> u64 {
 
 /// The batches that a byte limit gives for `rows` without predicates, by
 /// the definition: a batch is the longest run of at most [`BATCH_SIZE`] rows
-/// whose pages fit in `max_batch_bytes`, or that needs no more pages than
+/// whose pages fit in `max_batch_page_bytes`, or that needs no more pages than
 /// its first row.
 pub(super) fn expected_batches(
     file: &Bytes,
     columns: &[usize],
     rows: &[usize],
-    max_batch_bytes: u64,
+    max_batch_page_bytes: u64,
 ) -> Vec<Vec<usize>> {
     let mut batches = vec![];
     let mut rows = rows;
     while !rows.is_empty() {
         let bytes = |n: usize| len(&pages_of(file, columns, &rows[..n]));
         let n = (1..=rows.len().min(BATCH_SIZE))
-            .take_while(|n| bytes(*n) <= max_batch_bytes || bytes(*n) == bytes(1))
+            .take_while(|n| bytes(*n) <= max_batch_page_bytes || bytes(*n) == bytes(1))
             .last()
             .unwrap();
         batches.push(rows[..n].to_vec());
@@ -249,13 +249,16 @@ fn test_file_layout() {
 #[test]
 fn test_skewed_rows_end_a_batch_at_the_byte_limit() {
     let all_rows: Vec<usize> = (0..NUM_ROWS).collect();
-    for max_batch_bytes in [12_000, 6_000, 1_000] {
+    for max_batch_page_bytes in [12_000, 6_000, 1_000] {
         let run = run(
             &SKEWED,
-            builder(&SKEWED).with_max_batch_bytes(max_batch_bytes),
+            builder(&SKEWED).with_max_batch_page_bytes(max_batch_page_bytes),
         );
-        let expected = expected_batches(&SKEWED, &[ID, BLOB], &all_rows, max_batch_bytes);
-        assert_eq!(run.batches, expected, "max_batch_bytes = {max_batch_bytes}");
+        let expected = expected_batches(&SKEWED, &[ID, BLOB], &all_rows, max_batch_page_bytes);
+        assert_eq!(
+            run.batches, expected,
+            "max_batch_page_bytes = {max_batch_page_bytes}"
+        );
         // Each request holds the pages of the batch that the decoder does
         // not hold yet: the pages of the batch, without the pages of the
         // batch before it.
@@ -276,7 +279,7 @@ fn test_skewed_rows_end_a_batch_at_the_byte_limit() {
         assert_eq!(requests.next(), None);
     }
 
-    let run = run(&SKEWED, builder(&SKEWED).with_max_batch_bytes(12_000));
+    let run = run(&SKEWED, builder(&SKEWED).with_max_batch_page_bytes(12_000));
     // 20 small rows are a page of about 200 bytes of `id` and one of about
     // 400 bytes of `blob`. A large row is a page of about 5000 bytes, so
     // two of them fit in a batch.
@@ -308,7 +311,10 @@ fn test_skewed_rows_without_a_limit() {
 #[test]
 fn test_uniform_small_rows_keep_the_batch_size() {
     let without = run(&UNIFORM, builder(&UNIFORM));
-    let with = run(&UNIFORM, builder(&UNIFORM).with_max_batch_bytes(12_000));
+    let with = run(
+        &UNIFORM,
+        builder(&UNIFORM).with_max_batch_page_bytes(12_000),
+    );
     assert_eq!(with.batch_rows(), [64, 64, 64, 64, 44]);
     assert_eq!(with.batches, without.batches);
     assert_eq!(with.requests, without.requests);
@@ -318,7 +324,7 @@ fn test_uniform_small_rows_keep_the_batch_size() {
 /// and all rows of these pages, and not one row.
 #[test]
 fn test_one_page_larger_than_the_limit() {
-    let run = run(&UNIFORM, builder(&UNIFORM).with_max_batch_bytes(100));
+    let run = run(&UNIFORM, builder(&UNIFORM).with_max_batch_page_bytes(100));
     // A page has 20 rows in both columns
     assert_eq!(run.batch_rows(), [20; 15]);
     let expected: Vec<Vec<Range<u64>>> = (0..15)
@@ -328,12 +334,12 @@ fn test_one_page_larger_than_the_limit() {
     assert!(expected.iter().all(|request| len(request) > 100));
 
     // A limit of 0 is the same
-    let zero = self::run(&UNIFORM, builder(&UNIFORM).with_max_batch_bytes(0));
+    let zero = self::run(&UNIFORM, builder(&UNIFORM).with_max_batch_page_bytes(0));
     assert_eq!(zero.batches, run.batches);
     assert_eq!(zero.requests, run.requests);
 
     // One row that is larger than the limit is a batch of one row
-    let run = self::run(&SKEWED, builder(&SKEWED).with_max_batch_bytes(1_000));
+    let run = self::run(&SKEWED, builder(&SKEWED).with_max_batch_page_bytes(1_000));
     assert_eq!(
         run.batches[5..15],
         (100..110).map(|row| vec![row]).collect::<Vec<_>>()
@@ -346,7 +352,7 @@ fn test_one_page_larger_than_the_limit() {
 /// pages of the rows that pass.
 #[test]
 fn test_row_filter_limits_the_output_pages() {
-    let max_batch_bytes = 12_000;
+    let max_batch_page_bytes = 12_000;
     let filter = || {
         predicate(&SKEWED, ID, |batch, row| {
             id_is(batch, row, |id| id % 2 == 0)
@@ -356,7 +362,7 @@ fn test_row_filter_limits_the_output_pages() {
         &SKEWED,
         builder(&SKEWED)
             .with_row_filter(filter())
-            .with_max_batch_bytes(max_batch_bytes),
+            .with_max_batch_page_bytes(max_batch_page_bytes),
     );
     let passed: Vec<usize> = (0..NUM_ROWS).filter(|row| row % 2 == 0).collect();
     assert_eq!(run.batches.concat(), passed);
@@ -367,15 +373,19 @@ fn test_row_filter_limits_the_output_pages() {
     assert_eq!(run.batches[1], [102, 104]);
     for batch in &run.batches {
         let bytes = len(&pages_of(&SKEWED, &[ID, BLOB], batch));
-        assert!(bytes <= max_batch_bytes, "{:?}: {bytes}", batch.first());
+        assert!(
+            bytes <= max_batch_page_bytes,
+            "{:?}: {bytes}",
+            batch.first()
+        );
     }
     assert!(
         run.requests
             .iter()
-            .all(|request| len(request) <= max_batch_bytes)
+            .all(|request| len(request) <= max_batch_page_bytes)
     );
     assert!(
-        run.peak_buffered <= max_batch_bytes + 500,
+        run.peak_buffered <= max_batch_page_bytes + 500,
         "{}",
         run.peak_buffered
     );
@@ -386,14 +396,14 @@ fn test_row_filter_limits_the_output_pages() {
 /// batches have the rows of many windows.
 #[test]
 fn test_row_filter_limits_the_predicate_pages() {
-    let max_batch_bytes = 12_000;
+    let max_batch_page_bytes = 12_000;
     let filter = || predicate(&SKEWED, BLOB, |batch, row| blob_len(batch, row) > 1000);
     let run = run(
         &SKEWED,
         builder(&SKEWED)
             .with_projection(mask(&SKEWED, [ID]))
             .with_row_filter(filter())
-            .with_max_batch_bytes(max_batch_bytes),
+            .with_max_batch_page_bytes(max_batch_page_bytes),
     );
     // The 11 large rows are one batch
     let large: Vec<usize> = (100..110).chain([205]).collect();
@@ -401,7 +411,7 @@ fn test_row_filter_limits_the_predicate_pages() {
 
     // The windows, by the definition of the limit for the predicate column
     let all_rows: Vec<usize> = (0..NUM_ROWS).collect();
-    let windows = expected_batches(&SKEWED, &[BLOB], &all_rows, max_batch_bytes);
+    let windows = expected_batches(&SKEWED, &[BLOB], &all_rows, max_batch_page_bytes);
     assert_eq!(
         windows.iter().map(Vec::len).collect::<Vec<_>>(),
         [64, 38, 2, 2, 2, 64, 64, 64]
@@ -435,11 +445,11 @@ fn test_row_filter_limits_the_predicate_pages() {
     assert!(
         run.requests
             .iter()
-            .all(|request| len(request) <= max_batch_bytes)
+            .all(|request| len(request) <= max_batch_page_bytes)
     );
     // The predicate pages of one window, and one page of `id`
     assert!(
-        run.peak_buffered <= max_batch_bytes + 250,
+        run.peak_buffered <= max_batch_page_bytes + 250,
         "{}",
         run.peak_buffered
     );
@@ -465,24 +475,27 @@ fn test_row_filter_limits_the_predicate_pages() {
 /// than the limit.
 #[test]
 fn test_row_filter_on_an_output_column() {
-    let max_batch_bytes = 12_000;
+    let max_batch_page_bytes = 12_000;
     let filter = || predicate(&SKEWED, BLOB, |batch, row| blob_len(batch, row) > 1000);
     let builder = || {
         builder(&SKEWED)
             .with_projection(mask(&SKEWED, [ID, BLOB]))
             .with_row_filter(filter())
     };
-    let run = self::run(&SKEWED, builder().with_max_batch_bytes(max_batch_bytes));
+    let run = self::run(
+        &SKEWED,
+        builder().with_max_batch_page_bytes(max_batch_page_bytes),
+    );
     assert_eq!(run.batch_rows(), [2, 2, 2, 2, 2, 1]);
     assert!(
         run.requests
             .iter()
-            .all(|request| len(request) <= max_batch_bytes)
+            .all(|request| len(request) <= max_batch_page_bytes)
     );
     // While the decoder looks ahead, it holds the `blob` pages of the rows
     // that passed, up to the limit, and the predicate pages of one window.
     assert!(
-        run.peak_buffered <= 2 * max_batch_bytes + 500,
+        run.peak_buffered <= 2 * max_batch_page_bytes + 500,
         "{}",
         run.peak_buffered
     );
@@ -504,11 +517,11 @@ fn test_row_filter_on_an_output_column() {
     // The cached column chunk fits in the limit: the decoder uses the
     // cache, and requests the pages of the cache batches of the window:
     // rows 0..64 and 64..128.
-    let run = self::run(&SKEWED, builder().with_max_batch_bytes(chunk));
+    let run = self::run(&SKEWED, builder().with_max_batch_page_bytes(chunk));
     let cache_batches: Vec<usize> = (0..2 * BATCH_SIZE).collect();
     assert_eq!(run.requests[0], pages_of(&SKEWED, &[BLOB], &cache_batches));
     // One byte less: no cache, and only the pages of the window
-    let run = self::run(&SKEWED, builder().with_max_batch_bytes(chunk - 1));
+    let run = self::run(&SKEWED, builder().with_max_batch_page_bytes(chunk - 1));
     let window: Vec<usize> = (10..74).collect();
     assert_eq!(run.requests[0], pages_of(&SKEWED, &[BLOB], &window));
 }
@@ -523,7 +536,7 @@ fn test_without_offset_index_the_limit_does_not_apply() {
             .with_batch_size(BATCH_SIZE)
     };
     let without = run(&SKEWED, builder());
-    let with = run(&SKEWED, builder().with_max_batch_bytes(1_000));
+    let with = run(&SKEWED, builder().with_max_batch_page_bytes(1_000));
     assert_eq!(with.batch_rows(), [64, 64, 64, 64, 44]);
     assert_eq!(with.batches, without.batches);
     assert_eq!(with.requests.len(), 1);
@@ -534,7 +547,7 @@ fn test_without_offset_index_the_limit_does_not_apply() {
 /// counts bytes.
 #[test]
 fn test_selection_offset_and_limit() {
-    let max_batch_bytes = 12_000;
+    let max_batch_page_bytes = 12_000;
     // Rows 90..104 and 108..220
     let selection = RowSelection::from(vec![
         RowSelector::skip(90),
@@ -549,7 +562,7 @@ fn test_selection_offset_and_limit() {
             .with_row_selection(selection)
             .with_offset(5)
             .with_limit(100)
-            .with_max_batch_bytes(max_batch_bytes),
+            .with_max_batch_page_bytes(max_batch_page_bytes),
     );
     // The offset removes rows 90..95, and the limit the rows from 199 on
     let rows: Vec<usize> = (95..104).chain(108..199).collect();
@@ -557,7 +570,7 @@ fn test_selection_offset_and_limit() {
     assert_eq!(run.batches.concat(), rows);
     assert_eq!(
         run.batches,
-        expected_batches(&SKEWED, &[ID, BLOB], &rows, max_batch_bytes)
+        expected_batches(&SKEWED, &[ID, BLOB], &rows, max_batch_page_bytes)
     );
     // Rows 95..102, 102..104, 108..160 and 160..199
     assert_eq!(run.batch_rows(), [7, 2, 52, 39]);
@@ -590,7 +603,7 @@ fn test_scan_plan_has_the_order_of_the_requests() {
                 builder(&SKEWED)
                     .with_projection(mask(&SKEWED, projection.clone()))
                     .with_row_filter(filter())
-                    .with_max_batch_bytes(12_000)
+                    .with_max_batch_page_bytes(12_000)
             };
             let plan: Vec<PlannedRange> = builder().build().unwrap().scan_plan().collect();
             let mut decoder = builder().build().unwrap();
@@ -645,7 +658,7 @@ fn test_scan_plan_has_the_order_of_the_requests() {
 #[test]
 fn test_into_builder_keeps_the_limit() {
     let decoder = builder(&SKEWED)
-        .with_max_batch_bytes(12_000)
+        .with_max_batch_page_bytes(12_000)
         .build()
         .unwrap();
     let rebuilt = decoder.into_builder().unwrap();

@@ -345,7 +345,7 @@ pub(super) struct Scan {
     pub(super) policy: Option<RowSelectionPolicy>,
     pub(super) max_predicate_cache_size: Option<usize>,
     /// The byte limit of a batch of [`Scan::batch_decoder`].
-    pub(super) max_batch_bytes: Option<u64>,
+    pub(super) max_batch_page_bytes: Option<u64>,
 }
 
 impl Scan {
@@ -381,8 +381,8 @@ impl Scan {
         let mut builder = self
             .builder()
             .with_request_granularity(RequestGranularity::Batch);
-        if let Some(max_batch_bytes) = self.max_batch_bytes {
-            builder = builder.with_max_batch_bytes(max_batch_bytes);
+        if let Some(max_batch_page_bytes) = self.max_batch_page_bytes {
+            builder = builder.with_max_batch_page_bytes(max_batch_page_bytes);
         }
         builder.build().unwrap()
     }
@@ -439,7 +439,7 @@ fn assert_same_rows(scan: &Scan) -> Decoded {
     );
     // Do not print the batches: proptest runs a failing scan many times to
     // shrink it.
-    match scan.max_batch_bytes {
+    match scan.max_batch_page_bytes {
         None => assert!(batch_mode == actual, "batch mode differs for {scan:?}"),
         // A byte limit gives the same rows in more batches
         Some(_) => {
@@ -631,7 +631,7 @@ fn scan_strategy(heterogeneous: bool) -> impl Strategy<Value = Scan> {
                 predicates,
                 policy,
                 max_predicate_cache_size,
-                max_batch_bytes,
+                max_batch_page_bytes,
             )| Scan {
                 heterogeneous,
                 page_index_off,
@@ -644,7 +644,7 @@ fn scan_strategy(heterogeneous: bool) -> impl Strategy<Value = Scan> {
                 predicates,
                 policy,
                 max_predicate_cache_size,
-                max_batch_bytes,
+                max_batch_page_bytes,
             },
         )
 }

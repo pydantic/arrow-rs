@@ -3,13 +3,13 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! The byte limit of [`RequestGranularity::Batch`]. See
-//! [`ParquetPushDecoderBuilder::with_max_batch_bytes`].
+//! [`ParquetPushDecoderBuilder::with_max_batch_page_bytes`].
 //!
 //! The decoder and the [`ScanPlan`] both cut the rows of a row group with
 //! the functions of this module, so they agree on the windows.
 //!
 //! [`RequestGranularity::Batch`]: crate::arrow::push_decoder::RequestGranularity::Batch
-//! [`ParquetPushDecoderBuilder::with_max_batch_bytes`]: crate::arrow::push_decoder::ParquetPushDecoderBuilder::with_max_batch_bytes
+//! [`ParquetPushDecoderBuilder::with_max_batch_page_bytes`]: crate::arrow::push_decoder::ParquetPushDecoderBuilder::with_max_batch_page_bytes
 //! [`ScanPlan`]: crate::arrow::push_decoder::ScanPlan
 
 use super::{StageSchedule, take_rows};
@@ -176,7 +176,7 @@ pub(crate) fn first_rows(ranges: &VecDeque<Range<usize>>, n: usize) -> Vec<Range
 /// decoded with [`RequestGranularity::Batch`].
 ///
 /// A window has `batch_size` rows. With a byte limit, it ends earlier if the
-/// data pages of `columns` reach `max_batch_bytes`. It has at least one row.
+/// data pages of `columns` reach `max_batch_page_bytes`. It has at least one row.
 /// `columns` are the page locations of the columns that the first stage of
 /// the window reads, for the columns that have an offset index: the columns
 /// of the predicates, or the output columns if there are no predicates.
@@ -186,10 +186,10 @@ pub(crate) fn take_window<'a>(
     remaining: &mut VecDeque<Range<usize>>,
     row_count: usize,
     batch_size: usize,
-    max_batch_bytes: Option<u64>,
+    max_batch_page_bytes: Option<u64>,
     columns: impl IntoIterator<Item = &'a [PageLocation]>,
 ) -> Vec<Range<usize>> {
-    let Some(max_bytes) = max_batch_bytes else {
+    let Some(max_bytes) = max_batch_page_bytes else {
         return take_rows(remaining, batch_size);
     };
     let rows = first_rows(remaining, batch_size);
@@ -209,10 +209,10 @@ pub(crate) fn take_window<'a>(
 pub(crate) fn window_cache_projection<'a>(
     stages: &'a StageSchedule,
     row_group: &RowGroupMetaData,
-    max_batch_bytes: Option<u64>,
+    max_batch_page_bytes: Option<u64>,
 ) -> Option<&'a ProjectionMask> {
     let cache_projection = stages.cache_projection()?;
-    let Some(max_bytes) = max_batch_bytes else {
+    let Some(max_bytes) = max_batch_page_bytes else {
         return Some(cache_projection);
     };
     let cached_bytes: u64 = row_group

@@ -105,10 +105,10 @@ fn request_columns(file: &Bytes, requests: &[Vec<Range<u64>>]) -> Vec<(usize, us
 #[test]
 fn test_sparse_filter_requests_the_output_once_per_row_group() {
     let passed = [10, 100, 140, 160, 290];
-    for max_batch_bytes in [None, Some(12_000)] {
+    for max_batch_page_bytes in [None, Some(12_000)] {
         let mut builder = builder(&TWO_ROW_GROUPS).with_row_filter(id_in(&TWO_ROW_GROUPS, &passed));
-        if let Some(max_batch_bytes) = max_batch_bytes {
-            builder = builder.with_max_batch_bytes(max_batch_bytes);
+        if let Some(max_batch_page_bytes) = max_batch_page_bytes {
+            builder = builder.with_max_batch_page_bytes(max_batch_page_bytes);
         }
         let run = run(&TWO_ROW_GROUPS, builder);
         // One batch for each row group
@@ -119,7 +119,7 @@ fn test_sparse_filter_requests_the_output_once_per_row_group() {
         assert_eq!(
             request_columns(&TWO_ROW_GROUPS, &run.requests),
             [row_group_0, row_group_1].concat(),
-            "{max_batch_bytes:?}"
+            "{max_batch_page_bytes:?}"
         );
     }
 
@@ -212,18 +212,18 @@ fn test_dense_filter_requests_the_output_of_one_batch() {
 #[test]
 fn test_last_window_without_rows_returns_the_pending_rows() {
     let passed = [10, 100];
-    for max_batch_bytes in [None, Some(12_000)] {
+    for max_batch_page_bytes in [None, Some(12_000)] {
         let mut builder = builder(&UNIFORM).with_row_filter(id_in(&UNIFORM, &passed));
-        if let Some(max_batch_bytes) = max_batch_bytes {
-            builder = builder.with_max_batch_bytes(max_batch_bytes);
+        if let Some(max_batch_page_bytes) = max_batch_page_bytes {
+            builder = builder.with_max_batch_page_bytes(max_batch_page_bytes);
         }
         let run = run(&UNIFORM, builder);
-        assert_eq!(run.batches, [passed.to_vec()], "{max_batch_bytes:?}");
+        assert_eq!(run.batches, [passed.to_vec()], "{max_batch_page_bytes:?}");
         let windows = windows();
         let windows: Vec<&[usize]> = windows.iter().map(Vec::as_slice).collect();
         let mut expected = new_pages(&UNIFORM, ID, &windows);
         expected.push(pages_of(&UNIFORM, &[BLOB], &passed));
-        assert_eq!(run.requests, expected, "{max_batch_bytes:?}");
+        assert_eq!(run.requests, expected, "{max_batch_page_bytes:?}");
     }
 }
 
@@ -232,31 +232,31 @@ fn test_last_window_without_rows_returns_the_pending_rows() {
 /// ahead ends when these pages reach the limit.
 #[test]
 fn test_column_of_a_predicate_and_the_output_ends_the_look_ahead() {
-    let max_batch_bytes = 1_000;
+    let max_batch_page_bytes = 1_000;
     let passed = [0, 299];
     let run = run(
         &UNIFORM,
         builder(&UNIFORM)
             .with_row_filter(id_in(&UNIFORM, &passed))
-            .with_max_batch_bytes(max_batch_bytes),
+            .with_max_batch_page_bytes(max_batch_page_bytes),
     );
     // The output pages of the two rows do not fit in one batch
     assert_eq!(run.batches, [[0], [299]]);
     assert_eq!(
         run.batches,
-        expected_batches(&UNIFORM, &[ID, BLOB], &passed, max_batch_bytes)
+        expected_batches(&UNIFORM, &[ID, BLOB], &passed, max_batch_page_bytes)
     );
 
     // The windows of 64 rows fit in the limit
     let all_rows: Vec<usize> = (0..NUM_ROWS).collect();
-    let windows = expected_batches(&UNIFORM, &[ID], &all_rows, max_batch_bytes);
+    let windows = expected_batches(&UNIFORM, &[ID], &all_rows, max_batch_page_bytes);
     assert_eq!(windows, self::windows());
     let windows: Vec<&[usize]> = windows.iter().map(Vec::as_slice).collect();
     // The `id` pages of rows 0..64 fit in the limit, and those of rows
     // 0..128 do not
-    assert!(len(&pages_of(&UNIFORM, &[ID], windows[0])) <= max_batch_bytes);
+    assert!(len(&pages_of(&UNIFORM, &[ID], windows[0])) <= max_batch_page_bytes);
     let first_two: Vec<usize> = (0..128).collect();
-    assert!(len(&pages_of(&UNIFORM, &[ID], &first_two)) > max_batch_bytes);
+    assert!(len(&pages_of(&UNIFORM, &[ID], &first_two)) > max_batch_page_bytes);
 
     // The look ahead ends before the third window
     let predicate_requests = new_pages(&UNIFORM, ID, &windows);
@@ -271,7 +271,7 @@ fn test_column_of_a_predicate_and_the_output_ends_the_look_ahead() {
     ];
     assert_eq!(run.requests.iter().collect::<Vec<_>>(), expected);
     assert!(
-        run.peak_buffered <= 2 * max_batch_bytes,
+        run.peak_buffered <= 2 * max_batch_page_bytes,
         "{}",
         run.peak_buffered
     );
@@ -282,7 +282,7 @@ fn test_column_of_a_predicate_and_the_output_ends_the_look_ahead() {
         &UNIFORM,
         builder(&UNIFORM)
             .with_row_filter(id_in(&UNIFORM, &passed))
-            .with_max_batch_bytes(1_000_000),
+            .with_max_batch_page_bytes(1_000_000),
     );
     let output_requests = request_columns(&UNIFORM, &run.requests)
         .into_iter()
@@ -312,17 +312,17 @@ fn test_look_ahead_returns_the_row_group_output() {
             );
             let batch = run(file, builder(file).with_row_filter(filter(file)));
             assert_eq!(batch.batches, row_group.batches, "filter {idx}");
-            for max_batch_bytes in [0, 1_000, 12_000] {
+            for max_batch_page_bytes in [0, 1_000, 12_000] {
                 let limited = run(
                     file,
                     builder(file)
                         .with_row_filter(filter(file))
-                        .with_max_batch_bytes(max_batch_bytes),
+                        .with_max_batch_page_bytes(max_batch_page_bytes),
                 );
                 assert_eq!(
                     limited.batches.concat(),
                     row_group.batches.concat(),
-                    "filter {idx}, {max_batch_bytes}"
+                    "filter {idx}, {max_batch_page_bytes}"
                 );
             }
         }
@@ -339,7 +339,7 @@ fn test_look_ahead_returns_the_row_group_output() {
 /// request less, but a peak of 13,150 bytes.
 #[test]
 fn test_output_pages_end_the_look_ahead() {
-    let max_batch_bytes = 12_000;
+    let max_batch_page_bytes = 12_000;
     let sparse_rows = [10, 100, 102, 104, 106, 205, 290];
     let cases = [
         (
@@ -362,7 +362,7 @@ fn test_output_pages_end_the_look_ahead() {
             &SKEWED,
             builder(&SKEWED)
                 .with_row_filter(filter)
-                .with_max_batch_bytes(max_batch_bytes),
+                .with_max_batch_page_bytes(max_batch_page_bytes),
         );
         assert_eq!(run.batches.concat(), passed);
         assert_eq!(

@@ -137,7 +137,7 @@ impl RowGroupDecoderState {
 /// ready, so the batches are the same as with
 /// [`RequestGranularity::RowGroup`].
 ///
-/// With a byte limit ([`RowGroupReaderBuilder::max_batch_bytes`]), a window
+/// With a byte limit ([`RowGroupReaderBuilder::max_batch_page_bytes`]), a window
 /// and a batch can have fewer rows:
 ///
 /// | Unit | Ends at `batch_size` rows, or when | Function |
@@ -456,10 +456,10 @@ pub(crate) struct RowGroupReaderBuilder {
     /// How [`Self::try_build_incremental`] fetches and decodes row groups.
     request_granularity: RequestGranularity,
     /// The byte limit of a batch of [`Self::try_build_incremental`]. See
-    /// [`ParquetPushDecoderBuilder::with_max_batch_bytes`].
+    /// [`ParquetPushDecoderBuilder::with_max_batch_page_bytes`].
     ///
-    /// [`ParquetPushDecoderBuilder::with_max_batch_bytes`]: crate::arrow::push_decoder::ParquetPushDecoderBuilder::with_max_batch_bytes
-    max_batch_bytes: Option<u64>,
+    /// [`ParquetPushDecoderBuilder::with_max_batch_page_bytes`]: crate::arrow::push_decoder::ParquetPushDecoderBuilder::with_max_batch_page_bytes
+    max_batch_page_bytes: Option<u64>,
     /// `try_build_incremental` started the active row group.
     batch_mode_active: bool,
     /// The queue reads the active row group again later, so the decoder keeps
@@ -485,7 +485,7 @@ pub(crate) struct RowGroupReaderBuilderParts {
     /// are not re-requested.
     pub buffers: PushBuffers,
     pub request_granularity: RequestGranularity,
-    pub max_batch_bytes: Option<u64>,
+    pub max_batch_page_bytes: Option<u64>,
 }
 
 impl RowGroupReaderBuilder {
@@ -502,7 +502,7 @@ impl RowGroupReaderBuilder {
         buffers: PushBuffers,
         row_selection_policy: RowSelectionPolicy,
         request_granularity: RequestGranularity,
-        max_batch_bytes: Option<u64>,
+        max_batch_page_bytes: Option<u64>,
     ) -> Self {
         let (predicate_projections, cache_projection) = match &filter {
             Some(filter) => (
@@ -535,7 +535,7 @@ impl RowGroupReaderBuilder {
             buffers: Arc::new(std::sync::Mutex::new(buffers)),
             stages: Arc::new(stages),
             request_granularity,
-            max_batch_bytes,
+            max_batch_page_bytes,
             batch_mode_active: false,
             keep_passed_pages: false,
         }
@@ -561,7 +561,7 @@ impl RowGroupReaderBuilder {
             // Recomputed from `filter` when the builder is rebuilt.
             stages: _,
             request_granularity,
-            max_batch_bytes,
+            max_batch_page_bytes,
             batch_mode_active: _,
             keep_passed_pages: _,
         } = self;
@@ -577,7 +577,7 @@ impl RowGroupReaderBuilder {
             row_selection_policy,
             buffers,
             request_granularity,
-            max_batch_bytes,
+            max_batch_page_bytes,
         }
     }
 
@@ -1072,9 +1072,11 @@ impl RowGroupReaderBuilder {
                     windows.output_rows.extend(rows);
                     let look_ahead = has_predicates
                         && windows.pending_rows + windows.queued_rows < self.batch_size
-                        && self.max_batch_bytes.is_none_or(|max_batch_bytes| {
-                            windows.pending_bytes + windows.queued_bytes < max_batch_bytes
-                        });
+                        && self
+                            .max_batch_page_bytes
+                            .is_none_or(|max_batch_page_bytes| {
+                                windows.pending_bytes + windows.queued_bytes < max_batch_page_bytes
+                            });
                     let row_group_info = RowGroupInfo {
                         row_group_idx,
                         row_count,
@@ -1219,7 +1221,7 @@ impl RowGroupReaderBuilder {
             let cache_projection = window_cache_projection(
                 &self.stages,
                 self.metadata.row_group(row_group_idx),
-                self.max_batch_bytes,
+                self.max_batch_page_bytes,
             );
             Box::new(Windows::new(
                 plan_builder.selection(),
@@ -1284,7 +1286,7 @@ impl RowGroupReaderBuilder {
             &mut windows.remaining,
             row_count,
             self.batch_size,
-            self.max_batch_bytes,
+            self.max_batch_page_bytes,
             window_columns,
         );
         let plan_builder = ReadPlanBuilder::new(self.batch_size)
@@ -1347,8 +1349,8 @@ impl RowGroupReaderBuilder {
     /// The decoder holds these pages for the output reader while it looks
     /// ahead. A selective filter would else hold the full column chunks.
     fn shared_pages_fit(&self, row_group_idx: usize, row_count: usize, windows: &Windows) -> bool {
-        let (Some(max_batch_bytes), Some(first), Some(next)) = (
-            self.max_batch_bytes,
+        let (Some(max_batch_page_bytes), Some(first), Some(next)) = (
+            self.max_batch_page_bytes,
             windows.output_rows.front(),
             windows.remaining.front(),
         ) else {
@@ -1368,7 +1370,7 @@ impl RowGroupReaderBuilder {
             std::slice::from_ref(&held),
             row_count,
             shared_columns,
-            max_batch_bytes,
+            max_batch_page_bytes,
             false,
             None,
         );
@@ -1384,7 +1386,7 @@ impl RowGroupReaderBuilder {
         rows: &[Range<usize>],
         counted_row: Option<usize>,
     ) -> u64 {
-        if self.max_batch_bytes.is_none() {
+        if self.max_batch_page_bytes.is_none() {
             return 0;
         }
         let page_index = self.row_group_offset_index(row_group_idx);
@@ -1453,7 +1455,7 @@ impl RowGroupReaderBuilder {
             return;
         }
         let aligned = first_row - first_row % self.batch_size;
-        let exact = match self.max_batch_bytes {
+        let exact = match self.max_batch_page_bytes {
             Some(_) => first_row,
             None => aligned,
         };
@@ -1592,7 +1594,7 @@ impl RowGroupReaderBuilder {
             }
             AdvanceResult::Done(filter, _) => {
                 self.filter = Some(filter);
-                if self.max_batch_bytes.is_some() {
+                if self.max_batch_page_bytes.is_some() {
                     let next_window = row_group_info
                         .windows
                         .as_ref()
@@ -1637,7 +1639,7 @@ impl RowGroupReaderBuilder {
             }));
         }
         let max_rows = self.batch_size - windows.pending_rows;
-        let requested = match self.max_batch_bytes {
+        let requested = match self.max_batch_page_bytes {
             // The request holds the pages of all output rows of the window.
             // The decoder keeps the pages that an earlier step requested.
             None => {
@@ -1647,7 +1649,7 @@ impl RowGroupReaderBuilder {
                 windows.step_rows = take_rows(&mut windows.output_rows, max_rows);
                 requested
             }
-            Some(max_batch_bytes) => {
+            Some(max_batch_page_bytes) => {
                 let page_index = self.row_group_offset_index(row_group_idx);
                 let num_columns = self.metadata.row_group(row_group_idx).num_columns();
                 let output_columns = (0..num_columns)
@@ -1658,7 +1660,7 @@ impl RowGroupReaderBuilder {
                     &first_rows(&windows.output_rows, max_rows),
                     row_count,
                     output_columns,
-                    max_batch_bytes.saturating_sub(windows.pending_bytes),
+                    max_batch_page_bytes.saturating_sub(windows.pending_bytes),
                     windows.pending_rows == 0,
                     windows.pending_last_row,
                 );
@@ -1758,7 +1760,7 @@ impl RowGroupReaderBuilder {
         // limit, the decoder holds the output pages of a window until the
         // output reader has read all rows of the window.
         let next_row = match windows.output_rows.front() {
-            Some(next) if self.max_batch_bytes.is_some() => Some(next.start),
+            Some(next) if self.max_batch_page_bytes.is_some() => Some(next.start),
             Some(_) => None,
             None => windows.remaining.front().map(|next| next.start),
         };
@@ -1949,7 +1951,7 @@ impl RowGroupReaderBuilder {
             self.batch_size,
             Arc::clone(&self.stages),
             self.request_granularity == RequestGranularity::Batch,
-            self.max_batch_bytes,
+            self.max_batch_page_bytes,
         )
     }
 

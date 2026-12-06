@@ -196,7 +196,7 @@ pub struct PushDecoderInput {
     /// How [`ParquetPushDecoder::try_decode`] fetches and decodes row groups.
     request_granularity: RequestGranularity,
     /// The byte limit of a batch with [`RequestGranularity::Batch`].
-    max_batch_bytes: Option<u64>,
+    max_batch_page_bytes: Option<u64>,
 }
 
 /// How [`ParquetPushDecoder::try_decode`] requests data and decodes row
@@ -204,7 +204,7 @@ pub struct PushDecoderInput {
 ///
 /// Set with [`ParquetPushDecoderBuilder::with_request_granularity`]. Both
 /// values give the same batches in the same order, unless
-/// [`ParquetPushDecoderBuilder::with_max_batch_bytes`] is set.
+/// [`ParquetPushDecoderBuilder::with_max_batch_page_bytes`] is set.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RequestGranularity {
@@ -240,7 +240,7 @@ pub enum RequestGranularity {
     /// * The decoder releases the pages that the decoded windows passed. See
     ///   [`ParquetPushDecoder::buffered_bytes`].
     /// * A window of very large rows needs many bytes. To limit the bytes of
-    ///   a request, see [`ParquetPushDecoderBuilder::with_max_batch_bytes`].
+    ///   a request, see [`ParquetPushDecoderBuilder::with_max_batch_page_bytes`].
     /// * In one row group, use only the method that started the row group
     ///   ([`ParquetPushDecoder::try_decode`] or
     ///   [`ParquetPushDecoder::try_next_reader`]). The other method returns an
@@ -315,18 +315,18 @@ impl ParquetPushDecoderBuilder {
         }
     }
 
-    /// Limit the bytes of the data pages that one batch of
-    /// [`RequestGranularity::Batch`] reads.
+    /// Limit the compressed bytes of the data pages, as the offset index
+    /// lists them, that one batch of [`RequestGranularity::Batch`] reads.
     ///
     /// By default, a batch ends at `batch_size` rows. With very large rows,
     /// the pages of one batch can be a large part of a row group, and
     /// [`ParquetPushDecoder::try_decode`] requests them all at once. With
     /// this limit, a batch ends at `batch_size` rows or when its data pages
-    /// reach `max_batch_bytes`, whichever comes first. The decoder returns
+    /// reach `max_batch_page_bytes`, whichever comes first. The decoder returns
     /// the same rows in the same order, in more batches.
     ///
     /// ```text
-    /// batch_size = 4, max_batch_bytes = 100, pages of one row each
+    /// batch_size = 4, max_batch_page_bytes = 100, pages of one row each
     ///
     /// page bytes:  10  10  10  10 │ 60  30 │ 30  10  10 │ 250 │ 10
     /// batches:     ── 4 rows ──── │ 2 rows │ 3 rows ─── │  1  │ 1 row
@@ -349,10 +349,10 @@ impl ParquetPushDecoderBuilder {
     /// limit applies two times:
     ///
     /// 1. A window ends at `batch_size` rows or when the data pages of the
-    ///    predicate columns reach `max_batch_bytes`.
+    ///    predicate columns reach `max_batch_page_bytes`.
     /// 2. A batch ends at `batch_size` rows or when the data pages of the
     ///    output columns, for the rows that passed the predicates, reach
-    ///    `max_batch_bytes`. A batch can hold the rows of more than one
+    ///    `max_batch_page_bytes`. A batch can hold the rows of more than one
     ///    window, as without the limit.
     ///
     /// The decoder releases the pages of the columns that only the predicates
@@ -361,15 +361,15 @@ impl ParquetPushDecoderBuilder {
     /// large column.
     ///
     /// The decoder evaluates the predicates over the next windows until the
-    /// output pages of the rows that passed reach `max_batch_bytes`. It holds
+    /// output pages of the rows that passed reach `max_batch_page_bytes`. It holds
     /// the pages of the columns that the predicates and the output both read
     /// from the first row that passed on. It also stops when these pages
-    /// reach `max_batch_bytes`.
+    /// reach `max_batch_page_bytes`.
     ///
     /// # When a request is larger than the limit
     ///
     /// * A window and a batch hold at least one row. If the pages of one row
-    ///   are larger than `max_batch_bytes`, the decoder requests them. The
+    ///   are larger than `max_batch_page_bytes`, the decoder requests them. The
     ///   batch then also holds the other rows of these pages, up to
     ///   `batch_size` rows, because they need no more bytes.
     /// * The first request of a column chunk also holds its dictionary page.
@@ -377,9 +377,9 @@ impl ParquetPushDecoderBuilder {
     ///   [`ArrowReaderBuilder::with_max_predicate_cache_size`]) reads a column
     ///   in full batches of `batch_size` rows. The decoder uses the cache for
     ///   a row group only if the cached column chunks of the row group are
-    ///   not larger than `max_batch_bytes` in total. Then the pages that the
+    ///   not larger than `max_batch_page_bytes` in total. Then the pages that the
     ///   cache adds to the requests of a window are also not larger than
-    ///   `max_batch_bytes`. In other row groups, the decoder decodes these
+    ///   `max_batch_page_bytes`. In other row groups, the decoder decodes these
     ///   columns for the predicates and again for the output.
     /// * A file or a column without an offset index has no page sizes, so the
     ///   limit does not apply to it.
@@ -403,15 +403,15 @@ impl ParquetPushDecoderBuilder {
     ///     .with_request_granularity(RequestGranularity::Batch)
     ///     .with_batch_size(8192)
     ///     // A batch ends at 8192 rows or at 1 MiB of data pages
-    ///     .with_max_batch_bytes(1024 * 1024)
+    ///     .with_max_batch_page_bytes(1024 * 1024)
     /// # }
     /// ```
     ///
     /// [`RowFilter`]: crate::arrow::arrow_reader::RowFilter
-    pub fn with_max_batch_bytes(self, max_batch_bytes: u64) -> Self {
+    pub fn with_max_batch_page_bytes(self, max_batch_page_bytes: u64) -> Self {
         Self {
             input: PushDecoderInput {
-                max_batch_bytes: Some(max_batch_bytes),
+                max_batch_page_bytes: Some(max_batch_page_bytes),
                 ..self.input
             },
             ..self
@@ -477,7 +477,7 @@ impl ParquetPushDecoderBuilder {
                 PushDecoderInput {
                     buffers,
                     request_granularity,
-                    max_batch_bytes,
+                    max_batch_page_bytes,
                 },
             metadata: parquet_metadata,
             schema,
@@ -531,7 +531,7 @@ impl ParquetPushDecoderBuilder {
             buffers,
             row_selection_policy,
             request_granularity,
-            max_batch_bytes,
+            max_batch_page_bytes,
         );
 
         // Initialize the decoder with the configured options
@@ -579,12 +579,12 @@ fn builder_from_remaining(parts: RemainingRowGroupsParts) -> ParquetPushDecoderB
         row_selection_policy,
         buffers,
         request_granularity,
-        max_batch_bytes,
+        max_batch_page_bytes,
     } = reader_builder;
 
     ArrowReaderBuilder {
         input: PushDecoderInput {
-            max_batch_bytes,
+            max_batch_page_bytes,
             ..Default::default()
         },
         metadata,
