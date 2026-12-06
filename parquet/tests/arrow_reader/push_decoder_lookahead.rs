@@ -328,3 +328,48 @@ fn test_look_ahead_returns_the_row_group_output() {
         }
     }
 }
+
+/// With a byte limit, the look ahead ends when the output pages of the rows
+/// that passed reach the limit, and not only at `batch_size` rows. `id` is
+/// a predicate column and an output column, so the decoder holds its pages
+/// while it looks ahead. On [`SKEWED`], the sparse filter passes rows 100,
+/// 102 and 104 in the second window. Their `blob` pages reach the limit, so
+/// the look ahead ends there and the decoder holds fewer `id` pages. Without
+/// this rule, the decoder looks ahead to the end of the row group: one
+/// request less, but a peak of 13,150 bytes.
+#[test]
+fn test_output_pages_end_the_look_ahead() {
+    let max_batch_bytes = 12_000;
+    let sparse_rows = [10, 100, 102, 104, 106, 205, 290];
+    let cases = [
+        (
+            predicate(&SKEWED, ID, |batch, row| {
+                id_is(batch, row, |id| id % 2 == 0)
+            }),
+            (0..NUM_ROWS).step_by(2).collect::<Vec<_>>(),
+            11_181,
+            11,
+        ),
+        (
+            id_in(&SKEWED, &sparse_rows),
+            sparse_rows.to_vec(),
+            11_718,
+            9,
+        ),
+    ];
+    for (filter, passed, peak, requests) in cases {
+        let run = run(
+            &SKEWED,
+            builder(&SKEWED)
+                .with_row_filter(filter)
+                .with_max_batch_bytes(max_batch_bytes),
+        );
+        assert_eq!(run.batches.concat(), passed);
+        assert_eq!(
+            (run.peak_buffered, run.requests.len()),
+            (peak, requests),
+            "{:?}",
+            passed.first()
+        );
+    }
+}
