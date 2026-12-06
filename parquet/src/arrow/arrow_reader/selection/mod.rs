@@ -284,14 +284,7 @@ impl RowSelection {
                             }
                         });
 
-                if run_count == 0
-                    || auto_min_mask_runs(total_rows, threshold)
-                        .is_some_and(|min_runs| run_count >= min_runs)
-                {
-                    RowSelectionStrategy::Mask
-                } else {
-                    RowSelectionStrategy::Selectors
-                }
+                Self::auto_strategy_for_runs(total_rows, run_count, threshold)
             }
             RowSelectionInner::Mask(mask) => {
                 let mask = mask.mask();
@@ -308,6 +301,23 @@ impl RowSelection {
                     _ => RowSelectionStrategy::Selectors,
                 }
             }
+        }
+    }
+
+    /// The automatic strategy for a selector-backed selection of `total_rows`
+    /// rows in `run_count` non-empty selectors.
+    pub(super) fn auto_strategy_for_runs(
+        total_rows: usize,
+        run_count: usize,
+        threshold: usize,
+    ) -> RowSelectionStrategy {
+        if run_count == 0
+            || auto_min_mask_runs(total_rows, threshold)
+                .is_some_and(|min_runs| run_count >= min_runs)
+        {
+            RowSelectionStrategy::Mask
+        } else {
+            RowSelectionStrategy::Selectors
         }
     }
 

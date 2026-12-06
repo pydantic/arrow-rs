@@ -50,6 +50,18 @@ impl RowSelectionPolicy {
         }
     }
 
+    /// Resolve this policy for the selector-backed selection of `total_rows`
+    /// rows in `run_count` non-empty selectors, without building it.
+    pub(crate) fn resolve_runs(self, total_rows: usize, run_count: usize) -> RowSelectionStrategy {
+        match self {
+            Self::Selectors => RowSelectionStrategy::Selectors,
+            Self::Mask => RowSelectionStrategy::Mask,
+            Self::Auto { threshold } => {
+                RowSelection::auto_strategy_for_runs(total_rows, run_count, threshold)
+            }
+        }
+    }
+
     /// Materialize a selection according to this policy, preserving its full
     /// length, including trailing skips needed for selection composition.
     pub(crate) fn apply(self, selection: RowSelection) -> RowSelection {

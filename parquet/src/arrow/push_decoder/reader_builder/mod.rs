@@ -1418,7 +1418,7 @@ impl RowGroupReaderBuilder {
         windows.output_gaps = gaps;
         windows.queued_rows = 0;
         windows.queued_bytes = 0;
-        self.next_output_step(row_group_info, None)
+        self.next_output_step(row_group_info, None, Some(selection))
     }
 
     /// Release the pages of the active row group that no later window reads.
@@ -1571,7 +1571,7 @@ impl RowGroupReaderBuilder {
             _ => prep_null_mask_filter(&filter),
         };
         if filter.true_count() != filter.len() {
-            let passed = RowSelection::from_filters(&[filter]);
+            let passed = RowSelection::from_filters_mask(&[filter]);
             plan_builder = plan_builder.with_selection(Some(selection.and_then(&passed)));
         }
 
@@ -1617,10 +1617,14 @@ impl RowGroupReaderBuilder {
     /// the bytes that the batch has left. If no row fits, the step returns
     /// the batch, and the next step starts a new batch. The first step of a
     /// batch takes at least one row.
+    ///
+    /// `output_selection` is the selection of all rows of
+    /// [`Windows::output_rows`], if the caller built it.
     fn next_output_step(
         &self,
         mut row_group_info: RowGroupInfo,
         cache_info: Option<CacheInfo>,
+        output_selection: Option<RowSelection>,
     ) -> Result<NextState, ParquetError> {
         let (row_group_idx, row_count) = (row_group_info.row_group_idx, row_group_info.row_count);
         let Some(windows) = row_group_info.windows.as_mut() else {
@@ -1637,8 +1641,9 @@ impl RowGroupReaderBuilder {
             // The request holds the pages of all output rows of the window.
             // The decoder keeps the pages that an earlier step requested.
             None => {
-                let requested =
-                    ranges_to_selection(windows.output_rows.make_contiguous(), row_count);
+                let requested = output_selection.unwrap_or_else(|| {
+                    ranges_to_selection(windows.output_rows.make_contiguous(), row_count)
+                });
                 windows.step_rows = take_rows(&mut windows.output_rows, max_rows);
                 requested
             }
@@ -1761,7 +1766,7 @@ impl RowGroupReaderBuilder {
             self.release_passed_pages(row_group_idx, next_row, windows);
         }
         if windows.pending_rows < self.batch_size {
-            return self.next_output_step(row_group_info, cache_info);
+            return self.next_output_step(row_group_info, cache_info, None);
         }
 
         let Some(output) = windows.output_reader.as_mut() else {
@@ -1864,12 +1869,10 @@ impl RowGroupReaderBuilder {
         };
         // `Auto` uses the mean length of the runs. Remove the rows before
         // and after the window, which are one long skip each.
-        let start = first.start;
-        let window = RowSelection::from_consecutive_ranges(
-            rows.iter().map(|r| r.start - start..r.end - start),
-            last.end - start,
-        );
-        match self.row_selection_policy.resolve(Some(&window)) {
+        match self
+            .row_selection_policy
+            .resolve_runs(last.end - first.start, window_run_count(rows))
+        {
             RowSelectionStrategy::Selectors => Gaps::Skip,
             RowSelectionStrategy::Mask => Gaps::Decode(loaded_row_ranges_for_projection(
                 Some(selection),
@@ -2107,6 +2110,18 @@ pub(crate) fn selection_to_ranges(selection: &RowSelection) -> Vec<Range<usize>>
     out
 }
 
+/// The number of selectors of the selection of the sorted, non-empty `rows`,
+/// without the skips before the first row and after the last row.
+fn window_run_count(rows: &[Range<usize>]) -> usize {
+    // Adjacent ranges form one selected run. Each gap adds a skip and a
+    // selected run.
+    let gaps = rows
+        .windows(2)
+        .filter(|pair| pair[0].end != pair[1].start)
+        .count();
+    1 + 2 * gaps
+}
+
 /// Remove and return the first `n` rows of `ranges`.
 fn take_rows(ranges: &mut VecDeque<Range<usize>>, n: usize) -> Vec<Range<usize>> {
     let mut taken = vec![];
@@ -2140,6 +2155,26 @@ mod tests {
     use crate::file::page_index::offset_index::{OffsetIndexMetaData, PageLocation};
     use arrow_array::BooleanArray;
     use arrow_schema::{DataType as ArrowType, Field, Fields};
+
+    #[test]
+    fn window_run_count_matches_the_selectors_of_the_window() {
+        let cases: [&[Range<usize>]; 4] = [
+            std::slice::from_ref(&(3..5)),
+            &[3..5, 5..9],
+            &[3..5, 6..7, 7..8, 10..12],
+            &[0..1, 2..3, 4..5, 6..7],
+        ];
+        for rows in cases {
+            let start = rows[0].start;
+            let end = rows.last().unwrap().end;
+            let window = RowSelection::from_consecutive_ranges(
+                rows.iter().map(|r| r.start - start..r.end - start),
+                end - start,
+            );
+            assert_eq!(window_run_count(rows), window.iter().count(), "{rows:?}");
+        }
+        assert_eq!(window_run_count(&[3..5, 6..7, 7..8, 10..12]), 5);
+    }
 
     #[test]
     // Verify that the size of RowGroupDecoderState does not grow too large
