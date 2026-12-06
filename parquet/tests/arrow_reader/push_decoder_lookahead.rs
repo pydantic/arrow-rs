@@ -15,8 +15,8 @@
 //! requests.
 
 use super::push_decoder_batch_bytes::{
-    BATCH_SIZE, BLOB, ID, NUM_ROWS, SKEWED, UNIFORM, builder, expected_batches, id_is, len, load,
-    pages_of, predicate, run, write_file,
+    BATCH_SIZE, BLOB, ID, NUM_ROWS, SKEWED, UNIFORM, blob_len, builder, expected_batches, id_is,
+    len, load, mask, pages_of, predicate, run, write_file,
 };
 use arrow_array::RecordBatch;
 use bytes::Bytes;
@@ -135,6 +135,42 @@ fn test_sparse_filter_requests_the_output_once_per_row_group() {
     let mut expected = new_pages(&UNIFORM, ID, &windows);
     expected.push(pages_of(&UNIFORM, &[BLOB], &passed));
     assert_eq!(run.requests, expected);
+}
+
+/// A column that only the predicate reads: the decoder releases its pages
+/// after each window, also while it looks ahead. It holds the predicate
+/// pages of about one window, and not the column chunk.
+#[test]
+fn test_look_ahead_releases_the_pages_of_predicate_only_columns() {
+    let passed = [10, 100, 290];
+    // The rows that pass have a blob of 17 bytes, the others of 16
+    let file = write_file(NUM_ROWS, |row| 16 + usize::from(passed.contains(&row)));
+    let run = run(
+        &file,
+        builder(&file)
+            .with_projection(mask(&file, [ID]))
+            .with_row_filter(predicate(&file, BLOB, |batch, row| {
+                blob_len(batch, row) > 16
+            })),
+    );
+    assert_eq!(run.batches, [passed.to_vec()]);
+    // One output request, after the predicate requests of all windows
+    assert_eq!(run.requests.last(), Some(&pages_of(&file, &[ID], &passed)));
+    assert_eq!(run.requests.len(), windows().len() + 1);
+
+    let window_bytes = windows()
+        .iter()
+        .map(|window| len(&pages_of(&file, &[BLOB], window)))
+        .max()
+        .unwrap();
+    let all_rows: Vec<usize> = (0..NUM_ROWS).collect();
+    let chunk_bytes = len(&pages_of(&file, &[BLOB], &all_rows));
+    let output_bytes = len(&pages_of(&file, &[ID], &passed));
+    assert!(
+        run.peak_buffered <= window_bytes + output_bytes,
+        "{} > {window_bytes} + {output_bytes} (column chunk: {chunk_bytes})",
+        run.peak_buffered
+    );
 }
 
 /// A filter that passes half of the rows: the look ahead ends when the rows

@@ -1256,6 +1256,10 @@ impl RowGroupReaderBuilder {
         if let Some(first_row) = first_row {
             self.release_passed_pages(row_group_idx, first_row, &mut windows);
         }
+        if let (Some(_), Some(next)) = (windows.output_rows.front(), windows.remaining.front()) {
+            // The output reader does not read these columns
+            self.release_predicate_pages(row_group_idx, next.start);
+        }
         let page_index = self.row_group_offset_index(row_group_idx);
         let num_columns = self.metadata.row_group(row_group_idx).num_columns();
         // The columns that the first stage of the window reads
@@ -1463,6 +1467,11 @@ impl RowGroupReaderBuilder {
     /// The decoder then requests the output pages of the window. Without
     /// this release, it holds the predicate pages and the output pages of a
     /// window at the same time, which is two times the byte limit.
+    ///
+    /// While the decoder looks ahead, it also calls this for each window,
+    /// with or without a byte limit. [`Self::release_passed_pages`] keeps
+    /// the pages from the first queued output row on, and a selective
+    /// filter would else hold the full column chunks of these columns.
     fn release_predicate_pages(&self, row_group_idx: usize, first_row: usize) {
         if self.keep_passed_pages {
             return;

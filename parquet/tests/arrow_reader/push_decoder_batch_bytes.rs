@@ -211,7 +211,7 @@ pub(super) fn id_is(batch: &RecordBatch, row: usize, keep: impl Fn(i64) -> bool)
     keep(batch.column(0).as_primitive::<Int64Type>().value(row))
 }
 
-fn blob_len(batch: &RecordBatch, row: usize) -> usize {
+pub(super) fn blob_len(batch: &RecordBatch, row: usize) -> usize {
     batch.column(0).as_string::<i32>().value(row).len()
 }
 
