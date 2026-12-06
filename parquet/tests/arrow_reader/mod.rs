@@ -45,6 +45,7 @@ mod predicate_cache;
 mod push_decoder_batch_bytes;
 mod push_decoder_equivalence;
 mod push_decoder_incremental;
+mod push_decoder_lookahead;
 mod row_filter;
 mod statistics;
 

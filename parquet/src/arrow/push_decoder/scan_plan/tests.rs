@@ -881,12 +881,9 @@ fn plan_is_lazy() {
 }
 
 /// With [`RequestGranularity::Batch`], `try_decode` evaluates the row
-/// filter and decodes the output one window of `batch_size` rows at a time.
-/// The plan lists the ranges in the order of the requests.
-///
-/// The predicates keep rows in each window. If they removed all rows of a
-/// window, the decoder would request the later stages of that window in a
-/// later window.
+/// filter one window of `batch_size` rows at a time. It requests the output
+/// pages when the rows that pass fill a batch. The plan lists the ranges of
+/// each stage in the order of the requests.
 #[test]
 fn plan_order_matches_batch_requests_with_row_filter() {
     let filter = || {
@@ -920,11 +917,23 @@ fn plan_order_matches_batch_requests_with_row_filter() {
                     .unwrap_or_else(|| panic!("{name}: {r:?} is not planned"))
             })
             .collect();
-        assert!(positions.is_sorted(), "{name}: {positions:?}");
+        let stages: Vec<_> = positions.iter().map(|&idx| plan[idx].stage).collect();
+        for stage in [
+            ScanStage::Predicate(0),
+            ScanStage::Predicate(1),
+            ScanStage::Projection,
+        ] {
+            let of_stage: Vec<usize> = positions
+                .iter()
+                .zip(&stages)
+                .filter(|(_, s)| **s == stage)
+                .map(|(position, _)| *position)
+                .collect();
+            assert!(of_stage.is_sorted(), "{name}, {stage:?}: {of_stage:?}");
+        }
 
         // The decoder reads the predicate pages of later windows after the
         // output pages of earlier windows.
-        let stages: Vec<_> = positions.iter().map(|&idx| plan[idx].stage).collect();
         assert!(
             stages
                 .windows(2)

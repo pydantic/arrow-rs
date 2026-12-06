@@ -231,10 +231,12 @@ pub enum RequestGranularity {
     ///   index.
     /// * The decoder splits the selected rows of a row group into windows of
     ///   `batch_size` rows. For each window, it evaluates the [`RowFilter`]
-    ///   predicates in order, then decodes the output. Each of these steps
-    ///   requests only the pages that hold rows of the window. A predicate
-    ///   can remove rows, so a batch can contain the rows of more than one
-    ///   window.
+    ///   predicates in order. Each predicate requests only the pages that
+    ///   hold rows of the window. A predicate can remove rows, so the decoder
+    ///   evaluates the next windows until the rows that passed fill a batch,
+    ///   or until the row group ends. Then it requests the output pages of
+    ///   these rows in one request, and decodes them. A batch can thus
+    ///   contain the rows of more than one window.
     /// * The decoder releases the pages that the decoded windows passed. See
     ///   [`ParquetPushDecoder::buffered_bytes`].
     /// * A window of very large rows needs many bytes. To limit the bytes of
@@ -358,6 +360,12 @@ impl ParquetPushDecoderBuilder {
     /// limits do not add up, also if the predicates pass few rows of a very
     /// large column.
     ///
+    /// The decoder evaluates the predicates over the next windows until the
+    /// output pages of the rows that passed reach `max_batch_bytes`. It holds
+    /// the pages of the columns that the predicates and the output both read
+    /// from the first row that passed on. It also stops when these pages
+    /// reach `max_batch_bytes`.
+    ///
     /// # When a request is larger than the limit
     ///
     /// * A window and a batch hold at least one row. If the pages of one row
@@ -382,7 +390,7 @@ impl ParquetPushDecoderBuilder {
     ///   decoder counts bytes. Only the pages of the rows that the decoder
     ///   reads count.
     /// * [`ParquetPushDecoder::scan_plan`] lists the ranges in the order of
-    ///   the windows that this limit makes.
+    ///   the windows that this limit makes, for each stage.
     /// * The limit does not apply to [`RequestGranularity::RowGroup`] and to
     ///   [`ParquetPushDecoder::try_next_reader`].
     ///
@@ -627,9 +635,9 @@ fn builder_from_remaining(parts: RemainingRowGroupsParts) -> ParquetPushDecoderB
 ///
 /// With [`RequestGranularity::Batch`], the decoder requests only the pages of
 /// the next window of `batch_size` rows. If the caller pushes only the
-/// requested ranges, a window needs up to one round trip for each predicate
-/// and one for the output. The decoder releases the pages that the decoded
-/// windows passed. See [`Self::buffered_bytes`].
+/// requested ranges, a window needs up to one round trip for each predicate,
+/// and a batch needs one more for the output. The decoder releases the pages
+/// that the decoded windows passed. See [`Self::buffered_bytes`].
 #[derive(Debug)]
 pub struct ParquetPushDecoder {
     /// The inner state.
@@ -819,7 +827,8 @@ impl ParquetPushDecoder {
     /// pages that the decoded windows passed, except:
     ///
     /// * the pages from the last multiple of `batch_size` rows before the
-    ///   next window on. A later window or a predicate cache miss reads them,
+    ///   next row to decode on. A later window, the output of the rows that
+    ///   passed the predicates, or a predicate cache miss reads them,
     /// * dictionary pages,
     /// * column chunks without an offset index, which stay until the row
     ///   group is done,

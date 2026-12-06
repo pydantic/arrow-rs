@@ -146,11 +146,13 @@ pub(crate) use super::reader_builder::Stage as ScanStage;
 ///     [`ParquetPushDecoder::try_next_reader`] reads has the order of
 ///     [`RequestGranularity::RowGroup`].
 ///
-///     The decoder can request the ranges in another order. If the
-///     predicates remove all rows of a window, the decoder does not request
-///     the output ranges of that window. If a later window also reads one of
-///     these ranges, the decoder requests it there, after the predicate
-///     ranges of that later window.
+///     The decoder requests the ranges of each stage in plan order, but it
+///     can mix the stages in another order. It evaluates the predicates of
+///     the next windows until the rows that pass fill a batch, and then
+///     requests the output ranges of all these windows. If the predicates
+///     remove all rows of a window, the decoder does not request the output
+///     ranges of that window. If a later window also reads one of these
+///     ranges, the decoder requests it with the output of that later window.
 ///
 ///   In each stage, the ranges are ordered by the first row that they serve.
 ///   The ranges of one column chunk stay in file order.

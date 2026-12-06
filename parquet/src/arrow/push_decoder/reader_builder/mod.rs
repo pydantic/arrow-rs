@@ -116,10 +116,19 @@ impl RowGroupDecoderState {
 ///
 /// ```text
 /// Start ──► Filters ──► WaitingOnFilterData ──► StartData ──► WaitingOnData
-///   ▲          ▲                │  (one loop per predicate)        │
-///   │          └────────────────┘                                  │
-///   └──────────────────────── next window ─────────────────────────┘
+///   ▲ ▲        ▲                │  (one loop per predicate)  │       │
+///   │ │        └────────────────┘                            │       │
+///   │ └──────── look ahead: the passed rows fit in a batch ──┘       │
+///   └──────────────────────── next window ───────────────────────────┘
 /// ```
+///
+/// With predicates, `StartData` adds the rows that pass to
+/// [`Windows::output_rows`]. It requests their output pages only when these
+/// rows fill a batch, or when the row group ends. Thus a selective filter
+/// costs one output request for each batch, and not one for each window. A
+/// batch is full at `batch_size` rows, or when the output pages reach the
+/// byte limit, or when the held pages of the columns that the predicates and
+/// the output both read reach it. See [`RowGroupReaderBuilder::start_window`].
 ///
 /// The array readers live for the full row group. They read
 /// [`ColumnChunkData::Shared`], so they see the pages that the caller pushes
@@ -148,8 +157,16 @@ struct Windows {
     predicate_readers: Vec<Option<StepReader>>,
     /// The output reader, built when its first pages are pushed.
     output_reader: Option<StepReader>,
-    /// The rows of the current window that the output reader must still read.
+    /// The rows that passed the predicates and that the output reader must
+    /// still read, sorted. With predicates, they can be rows of several
+    /// windows.
     output_rows: VecDeque<Range<usize>>,
+    /// The number of rows of `output_rows` before the first output step.
+    queued_rows: usize,
+    /// The size of the output data pages of `output_rows` before the first
+    /// output step, without the pages that `pending_bytes` counts, if there
+    /// is a byte limit.
+    queued_bytes: u64,
     /// The first rows of `output_rows`, removed from it: the rows that the
     /// output reader reads next. The decoder waits on their pages.
     step_rows: Vec<Range<usize>>,
@@ -189,6 +206,8 @@ impl Windows {
             predicate_readers: (0..num_predicates).map(|_| None).collect(),
             output_reader: None,
             output_rows: VecDeque::new(),
+            queued_rows: 0,
+            queued_bytes: 0,
             step_rows: vec![],
             output_gaps: Gaps::Skip,
             pending_rows: 0,
@@ -1029,23 +1048,36 @@ impl RowGroupReaderBuilder {
                         .selection()
                         .map(selection_to_ranges)
                         .unwrap_or_default();
-                    windows.output_gaps = match plan_builder.selection() {
-                        Some(selection) => {
-                            self.gaps(row_group_idx, row_count, &self.projection, selection, &rows)
-                        }
-                        None => Gaps::Skip,
+                    let has_predicates = !windows.predicate_readers.is_empty();
+                    if has_predicates {
+                        let counted_row = windows
+                            .output_rows
+                            .back()
+                            .map(|last| last.end - 1)
+                            .or(windows.pending_last_row);
+                        windows.queued_bytes +=
+                            self.output_bytes(row_group_idx, row_count, &rows, counted_row);
+                        windows.queued_rows += rows.iter().map(|r| r.end - r.start).sum::<usize>();
+                    }
+                    windows.output_rows.extend(rows);
+                    let look_ahead = has_predicates
+                        && windows.pending_rows + windows.queued_rows < self.batch_size
+                        && self.max_batch_bytes.is_none_or(|max_batch_bytes| {
+                            windows.pending_bytes + windows.queued_bytes < max_batch_bytes
+                        });
+                    let row_group_info = RowGroupInfo {
+                        row_group_idx,
+                        row_count,
+                        plan_builder,
+                        budget: remaining_budget,
+                        windows: Some(windows),
                     };
-                    windows.output_rows = rows.into();
-                    return self.next_output_step(
-                        RowGroupInfo {
-                            row_group_idx,
-                            row_count,
-                            plan_builder,
-                            budget: remaining_budget,
-                            windows: Some(windows),
-                        },
-                        cache_info,
-                    );
+                    if look_ahead {
+                        return Ok(NextState::again(RowGroupDecoderState::Start {
+                            row_group_info,
+                        }));
+                    }
+                    return self.flush_output(row_group_info);
                 }
                 let fetch = self.stages.fetch(Stage::Projection);
                 let data_request = DataRequestBuilder::new(
@@ -1187,6 +1219,20 @@ impl RowGroupReaderBuilder {
             ))
         });
 
+        if !windows.output_rows.is_empty()
+            && (windows.remaining.is_empty()
+                || budget.is_exhausted()
+                || !self.shared_pages_fit(row_group_idx, row_count, &windows))
+        {
+            return self.flush_output(RowGroupInfo {
+                row_group_idx,
+                row_count,
+                plan_builder,
+                budget,
+                windows: Some(windows),
+            });
+        }
+
         if windows.remaining.is_empty() || budget.is_exhausted() {
             // Return the rows that did not fill a batch
             let result = match windows.output_reader.as_mut() {
@@ -1201,8 +1247,14 @@ impl RowGroupReaderBuilder {
             return Ok(NextState::result(RowGroupDecoderState::Finished, result));
         }
 
-        if let Some(next) = windows.remaining.front() {
-            self.release_passed_pages(row_group_idx, next.start, &mut windows);
+        // The output reader has not read the rows of `output_rows` yet
+        let first_row = windows
+            .output_rows
+            .front()
+            .or_else(|| windows.remaining.front())
+            .map(|first| first.start);
+        if let Some(first_row) = first_row {
+            self.release_passed_pages(row_group_idx, first_row, &mut windows);
         }
         let page_index = self.row_group_offset_index(row_group_idx);
         let num_columns = self.metadata.row_group(row_group_idx).num_columns();
@@ -1272,6 +1324,87 @@ impl RowGroupReaderBuilder {
             column_chunks: None,
             filter_info: FilterInfo::new(filter, cache_info),
         }))
+    }
+
+    /// Returns false if the pages of the columns that a predicate and the
+    /// output both read do not fit in the byte limit, from the first row of
+    /// [`Windows::output_rows`] to the next window.
+    ///
+    /// The decoder holds these pages for the output reader while it looks
+    /// ahead. A selective filter would else hold the full column chunks.
+    fn shared_pages_fit(&self, row_group_idx: usize, row_count: usize, windows: &Windows) -> bool {
+        let (Some(max_batch_bytes), Some(first), Some(next)) = (
+            self.max_batch_bytes,
+            windows.output_rows.front(),
+            windows.remaining.front(),
+        ) else {
+            return true;
+        };
+        let page_index = self.row_group_offset_index(row_group_idx);
+        let num_columns = self.metadata.row_group(row_group_idx).num_columns();
+        let shared_columns = (0..num_columns)
+            .filter(|column_idx| {
+                self.stages.predicate_reads(*column_idx)
+                    && self.projection.leaf_included(*column_idx)
+            })
+            .filter_map(|column_idx| page_index.as_ref()?.page_locations(column_idx))
+            .map(Vec::as_slice);
+        let held = first.start..next.start;
+        let prefix = rows_within(
+            std::slice::from_ref(&held),
+            row_count,
+            shared_columns,
+            max_batch_bytes,
+            false,
+            None,
+        );
+        prefix.rows == held.len()
+    }
+
+    /// The size of the output data pages of `rows`, without the pages of
+    /// `counted_row`. Zero without a byte limit.
+    fn output_bytes(
+        &self,
+        row_group_idx: usize,
+        row_count: usize,
+        rows: &[Range<usize>],
+        counted_row: Option<usize>,
+    ) -> u64 {
+        if self.max_batch_bytes.is_none() {
+            return 0;
+        }
+        let page_index = self.row_group_offset_index(row_group_idx);
+        let num_columns = self.metadata.row_group(row_group_idx).num_columns();
+        let output_columns = (0..num_columns)
+            .filter(|column_idx| self.projection.leaf_included(*column_idx))
+            .filter_map(|column_idx| page_index.as_ref()?.page_locations(column_idx))
+            .map(Vec::as_slice);
+        rows_within(
+            rows,
+            row_count,
+            output_columns,
+            u64::MAX,
+            false,
+            counted_row,
+        )
+        .bytes
+    }
+
+    /// End the look ahead: resolve the [`RowSelectionPolicy`] for all rows of
+    /// [`Windows::output_rows`], and request the pages of the first output
+    /// step.
+    fn flush_output(&self, mut row_group_info: RowGroupInfo) -> Result<NextState, ParquetError> {
+        let (row_group_idx, row_count) = (row_group_info.row_group_idx, row_group_info.row_count);
+        let Some(windows) = row_group_info.windows.as_mut() else {
+            return Err(general_err!("Internal Error: window state missing"));
+        };
+        let rows = windows.output_rows.make_contiguous();
+        let selection = ranges_to_selection(rows, row_count);
+        let gaps = self.gaps(row_group_idx, row_count, &self.projection, &selection, rows);
+        windows.output_gaps = gaps;
+        windows.queued_rows = 0;
+        windows.queued_bytes = 0;
+        self.next_output_step(row_group_info, None)
     }
 
     /// Release the pages of the active row group that no later window reads.
@@ -1457,9 +1590,9 @@ impl RowGroupReaderBuilder {
         })
     }
 
-    /// Take the next rows of the current window that the output reader
-    /// reads, and wait on their pages. If the output reader read all rows of
-    /// the window, start the next window.
+    /// Take the next rows of [`Windows::output_rows`] that the output reader
+    /// reads, and wait on their pages. If the output reader read all of
+    /// them, start the next window.
     ///
     /// With a byte limit, a step takes the rows whose output pages fit in
     /// the bytes that the batch has left. If no row fits, the step returns

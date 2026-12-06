@@ -17,24 +17,24 @@ use parquet::DecodeResult;
 use parquet::arrow::arrow_reader::{
     ArrowPredicateFn, ArrowReaderMetadata, ArrowReaderOptions, RowFilter, RowSelection, RowSelector,
 };
-use parquet::arrow::push_decoder::{ParquetPushDecoderBuilder, RequestGranularity};
+use parquet::arrow::push_decoder::{ParquetPushDecoderBuilder, PlannedRange, RequestGranularity};
 use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::WriterProperties;
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
-const BATCH_SIZE: usize = 64;
-const NUM_ROWS: usize = 300;
+pub(super) const BATCH_SIZE: usize = 64;
+pub(super) const NUM_ROWS: usize = 300;
 /// Leaf column indexes.
-const ID: usize = 0;
-const BLOB: usize = 1;
+pub(super) const ID: usize = 0;
+pub(super) const BLOB: usize = 1;
 
-/// One row group of [`NUM_ROWS`] rows, without dictionary pages and without
-/// compression. Columns: `id` (Int64, the row number) and `blob` (Utf8, of
-/// `blob_len(row)` bytes). A data page ends after 20 rows, or after the row
-/// that makes it larger than 1000 bytes.
-fn write_file(blob_len: impl Fn(usize) -> usize) -> Bytes {
+/// [`NUM_ROWS`] rows in row groups of `row_group_rows` rows, without
+/// dictionary pages and without compression. Columns: `id` (Int64, the row
+/// number) and `blob` (Utf8, of `blob_len(row)` bytes). A data page ends
+/// after 20 rows, or after the row that makes it larger than 1000 bytes.
+pub(super) fn write_file(row_group_rows: usize, blob_len: impl Fn(usize) -> usize) -> Bytes {
     let id: ArrayRef = Arc::new(Int64Array::from_iter_values(0..NUM_ROWS as i64));
     let blob: ArrayRef = Arc::new(StringArray::from_iter_values(
         (0..NUM_ROWS).map(|row| "x".repeat(blob_len(row))),
@@ -46,6 +46,7 @@ fn write_file(blob_len: impl Fn(usize) -> usize) -> Bytes {
         .set_data_page_size_limit(1000)
         // The writer checks the page limits after each write batch
         .set_write_batch_size(1)
+        .set_max_row_group_row_count(Some(row_group_rows))
         .build();
     let mut buffer = vec![];
     let mut writer = ArrowWriter::try_new(&mut buffer, batch.schema(), Some(props)).unwrap();
@@ -56,35 +57,35 @@ fn write_file(blob_len: impl Fn(usize) -> usize) -> Bytes {
 
 /// Rows 100..110 and row 205 have a blob of 5000 bytes, each in a page of
 /// its own. The other rows have a blob of 16 bytes, 20 rows in a page.
-static SKEWED: LazyLock<Bytes> = LazyLock::new(|| {
-    write_file(|row| match row {
+pub(super) static SKEWED: LazyLock<Bytes> = LazyLock::new(|| {
+    write_file(NUM_ROWS, |row| match row {
         100..110 | 205 => 5000,
         _ => 16,
     })
 });
 
 /// Each row has a blob of 16 bytes.
-static UNIFORM: LazyLock<Bytes> = LazyLock::new(|| write_file(|_| 16));
+pub(super) static UNIFORM: LazyLock<Bytes> = LazyLock::new(|| write_file(NUM_ROWS, |_| 16));
 
-fn load(file: &Bytes, policy: PageIndexPolicy) -> ArrowReaderMetadata {
+pub(super) fn load(file: &Bytes, policy: PageIndexPolicy) -> ArrowReaderMetadata {
     let options = ArrowReaderOptions::new().with_page_index_policy(policy);
     ArrowReaderMetadata::load(file, options).unwrap()
 }
 
-fn builder(file: &Bytes) -> ParquetPushDecoderBuilder {
+pub(super) fn builder(file: &Bytes) -> ParquetPushDecoderBuilder {
     ParquetPushDecoderBuilder::new_with_metadata(load(file, PageIndexPolicy::Required))
         .with_request_granularity(RequestGranularity::Batch)
         .with_batch_size(BATCH_SIZE)
 }
 
-fn mask(file: &Bytes, leaves: impl IntoIterator<Item = usize>) -> ProjectionMask {
+pub(super) fn mask(file: &Bytes, leaves: impl IntoIterator<Item = usize>) -> ProjectionMask {
     let metadata = load(file, PageIndexPolicy::Skip);
     ProjectionMask::leaves(metadata.metadata().file_metadata().schema_descr(), leaves)
 }
 
 /// The data pages of a column of the only row group: the rows and the byte
 /// range of each page.
-fn pages(file: &Bytes, column: usize) -> Vec<(Range<usize>, Range<u64>)> {
+pub(super) fn pages(file: &Bytes, column: usize) -> Vec<(Range<usize>, Range<u64>)> {
     let metadata = load(file, PageIndexPolicy::Required);
     let page_index = metadata.metadata().page_index_for_row_group(0);
     let locations = page_index.page_locations(column).unwrap();
@@ -105,7 +106,7 @@ fn pages(file: &Bytes, column: usize) -> Vec<(Range<usize>, Range<u64>)> {
 }
 
 /// The byte ranges of the pages of `columns` that hold a row of `rows`.
-fn pages_of(file: &Bytes, columns: &[usize], rows: &[usize]) -> Vec<Range<u64>> {
+pub(super) fn pages_of(file: &Bytes, columns: &[usize], rows: &[usize]) -> Vec<Range<u64>> {
     let mut ranges: Vec<Range<u64>> = columns
         .iter()
         .flat_map(|column| pages(file, *column))
@@ -116,7 +117,7 @@ fn pages_of(file: &Bytes, columns: &[usize], rows: &[usize]) -> Vec<Range<u64>> 
     ranges
 }
 
-fn len(ranges: &[Range<u64>]) -> u64 {
+pub(super) fn len(ranges: &[Range<u64>]) -> u64 {
     ranges.iter().map(|range| range.end - range.start).sum()
 }
 
@@ -124,7 +125,7 @@ fn len(ranges: &[Range<u64>]) -> u64 {
 /// the definition: a batch is the longest run of at most [`BATCH_SIZE`] rows
 /// whose pages fit in `max_batch_bytes`, or that needs no more pages than
 /// its first row.
-fn expected_batches(
+pub(super) fn expected_batches(
     file: &Bytes,
     columns: &[usize],
     rows: &[usize],
@@ -146,24 +147,24 @@ fn expected_batches(
 
 /// What a decode run did.
 #[derive(Debug, Default)]
-struct Run {
+pub(super) struct Run {
     /// The `id` values of each batch.
-    batches: Vec<Vec<usize>>,
+    pub(super) batches: Vec<Vec<usize>>,
     /// The ranges of each `NeedsData`, sorted.
-    requests: Vec<Vec<Range<u64>>>,
+    pub(super) requests: Vec<Vec<Range<u64>>>,
     /// The most bytes that the decoder buffered.
-    peak_buffered: u64,
+    pub(super) peak_buffered: u64,
 }
 
 impl Run {
-    fn batch_rows(&self) -> Vec<usize> {
+    pub(super) fn batch_rows(&self) -> Vec<usize> {
         self.batches.iter().map(Vec::len).collect()
     }
 }
 
 /// Decode `file`, pushing exactly the requested ranges. The output must
 /// have the `id` column first.
-fn run(file: &Bytes, builder: ParquetPushDecoderBuilder) -> Run {
+pub(super) fn run(file: &Bytes, builder: ParquetPushDecoderBuilder) -> Run {
     let mut decoder = builder.build().unwrap();
     let mut run = Run::default();
     loop {
@@ -191,7 +192,7 @@ fn run(file: &Bytes, builder: ParquetPushDecoderBuilder) -> Run {
 }
 
 /// A predicate on one column that passes the rows where `keep(value)`.
-fn predicate(
+pub(super) fn predicate(
     file: &Bytes,
     column: usize,
     keep: impl Fn(&RecordBatch, usize) -> bool + Send + 'static,
@@ -206,7 +207,7 @@ fn predicate(
     ))])
 }
 
-fn id_is(batch: &RecordBatch, row: usize, keep: impl Fn(i64) -> bool) -> bool {
+pub(super) fn id_is(batch: &RecordBatch, row: usize, keep: impl Fn(i64) -> bool) -> bool {
     keep(batch.column(0).as_primitive::<Int64Type>().value(row))
 }
 
@@ -478,8 +479,10 @@ fn test_row_filter_on_an_output_column() {
             .iter()
             .all(|request| len(request) <= max_batch_bytes)
     );
+    // While the decoder looks ahead, it holds the `blob` pages of the rows
+    // that passed, up to the limit, and the predicate pages of one window.
     assert!(
-        run.peak_buffered <= max_batch_bytes + 500,
+        run.peak_buffered <= 2 * max_batch_bytes + 500,
         "{}",
         run.peak_buffered
     );
@@ -565,19 +568,23 @@ fn test_selection_offset_and_limit() {
     }
 }
 
-/// `scan_plan` lists the ranges in the order of the requests, also if the
-/// limit makes windows of different lengths.
+/// `scan_plan` lists the ranges of each stage in the order of the requests,
+/// also if the limit makes windows of different lengths. The decoder looks
+/// ahead with the predicates, so it can request the predicate pages of a
+/// later window before the output pages of an earlier one.
 #[test]
 fn test_scan_plan_has_the_order_of_the_requests() {
-    let filters: [fn() -> RowFilter; 2] = [
-        || predicate(&SKEWED, BLOB, |batch, row| blob_len(batch, row) > 0),
-        || {
+    let filters: [(usize, fn() -> RowFilter); 2] = [
+        (BLOB, || {
+            predicate(&SKEWED, BLOB, |batch, row| blob_len(batch, row) > 0)
+        }),
+        (ID, || {
             predicate(&SKEWED, ID, |batch, row| {
                 id_is(batch, row, |id| id % 2 == 0)
             })
-        },
+        }),
     ];
-    for (idx, filter) in filters.into_iter().enumerate() {
+    for (idx, (predicate_column, filter)) in filters.into_iter().enumerate() {
         for projection in [vec![ID], vec![BLOB], vec![ID, BLOB]] {
             let builder = || {
                 builder(&SKEWED)
@@ -585,12 +592,7 @@ fn test_scan_plan_has_the_order_of_the_requests() {
                     .with_row_filter(filter())
                     .with_max_batch_bytes(12_000)
             };
-            let plan: Vec<Range<u64>> = builder()
-                .build()
-                .unwrap()
-                .scan_plan()
-                .map(|planned| planned.range)
-                .collect();
+            let plan: Vec<PlannedRange> = builder().build().unwrap().scan_plan().collect();
             let mut decoder = builder().build().unwrap();
             let mut requested = vec![];
             loop {
@@ -609,16 +611,31 @@ fn test_scan_plan_has_the_order_of_the_requests() {
             }
             let positions: Vec<usize> = requested
                 .iter()
-                .map(|range| plan.iter().position(|planned| planned == range).unwrap())
+                .map(|range| {
+                    plan.iter()
+                        .position(|planned| planned.range == *range)
+                        .unwrap()
+                })
                 .collect();
-            assert!(
-                positions.is_sorted(),
-                "filter {idx}, {projection:?}: {positions:?}"
-            );
+            for predicate_stage in [true, false] {
+                let of_stage: Vec<usize> = positions
+                    .iter()
+                    .copied()
+                    .filter(|position| {
+                        (plan[*position].column == predicate_column) == predicate_stage
+                    })
+                    .collect();
+                assert!(
+                    of_stage.is_sorted(),
+                    "filter {idx}, {projection:?}: {of_stage:?}"
+                );
+            }
             if idx == 0 {
                 // The predicate passes all rows, so the decoder requests
                 // all planned ranges
-                assert_eq!(requested, plan, "filter {idx}, {projection:?}");
+                let mut sorted = positions.clone();
+                sorted.sort_unstable();
+                assert_eq!(sorted, (0..plan.len()).collect::<Vec<_>>());
             }
         }
     }
