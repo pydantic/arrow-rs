@@ -49,7 +49,8 @@ pub(super) fn scan_ranges_from_mask(
 
 /// Byte ranges of the data pages containing at least one selected row.
 ///
-/// The cost is `O(log pages)` for each skip and `O(pages)` for each selected
+/// The cost is `O(1)` for a skip within a page, `O(log pages)` for any
+/// other skip, and `O(pages)` for each selected
 /// run in the pages that it covers. Thus, a selection of a few rows of a
 /// large column chunk does not visit all pages.
 #[inline]
@@ -73,6 +74,14 @@ where
     for selector in selectors {
         let end = row_offset + selector.row_count;
         if selector.skip {
+            // A short skip often stays in the current page, so test the next page before searching.
+            let leaves_page = page_locations
+                .get(page_idx + 1)
+                .is_some_and(|next| next.first_row_index as usize <= end);
+            if !leaves_page {
+                row_offset = end;
+                continue;
+            }
             // Go to the page that holds the first row after the skip
             let after = page_locations[page_idx..]
                 .partition_point(|page| page.first_row_index as usize <= end);
@@ -208,6 +217,56 @@ mod tests {
                 "{selectors:?} {pages:?}"
             );
         }
+
+        let pages: Vec<PageLocation> = [0, 10, 20, 30]
+            .into_iter()
+            .enumerate()
+            .map(|(idx, first_row_index)| PageLocation {
+                offset: 100 * idx as i64,
+                compressed_page_size: 100,
+                first_row_index,
+            })
+            .collect();
+        let cases: [Vec<RowSelector>; 3] = [
+            // Alternating 1-row selectors in one page
+            (0..8)
+                .map(|row| match row % 2 {
+                    0 => RowSelector::skip(1),
+                    _ => RowSelector::select(1),
+                })
+                .collect(),
+            // A skip that ends exactly on a page start
+            vec![
+                RowSelector::select(1),
+                RowSelector::skip(19),
+                RowSelector::select(1),
+            ],
+            // Alternating 1-row selectors across all pages
+            (0..40)
+                .map(|row| match row % 2 {
+                    0 => RowSelector::skip(1),
+                    _ => RowSelector::select(1),
+                })
+                .collect(),
+        ];
+        for selectors in cases {
+            assert_eq!(
+                scan_ranges_from_selectors(selectors.iter().copied(), &pages),
+                scan_all_pages(&selectors, &pages),
+                "{selectors:?}"
+            );
+        }
+        assert_eq!(
+            scan_ranges_from_selectors(
+                [
+                    RowSelector::select(1),
+                    RowSelector::skip(19),
+                    RowSelector::select(1)
+                ],
+                &pages
+            ),
+            vec![0..100, 200..300]
+        );
     }
 
     fn page_locations(starts: impl IntoIterator<Item = usize>) -> Vec<PageLocation> {
