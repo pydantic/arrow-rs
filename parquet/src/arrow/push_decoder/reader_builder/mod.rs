@@ -272,19 +272,29 @@ impl StepReader {
     /// Read the rows of `ranges`, which are sorted. [`Self::take_batch`]
     /// returns the rows.
     fn read_rows(&mut self, ranges: &[Range<usize>], gaps: &Gaps) -> Result<(), ParquetError> {
-        let mut previous_end = None;
+        // The reader decodes the selected rows and the decoded gaps between
+        // them with one `read_records` call. A dense filter selects many runs
+        // of a few rows, and one call per run costs much more than the rows
+        // it decodes.
+        let mut run: Option<Range<usize>> = None;
         for range in ranges {
-            if let Some(end) = previous_end
-                && end < range.start
-                && gaps.decodes(&(end..range.start))
-            {
-                self.decode(end..range.start)?;
-                self.mask.append_n(range.start - end, false);
-                self.decoded_gap = true;
+            match run.as_mut() {
+                Some(run) if run.end == range.start => run.end = range.end,
+                Some(run) if run.end < range.start && gaps.decodes(&(run.end..range.start)) => {
+                    self.mask.append_n(range.start - run.end, false);
+                    self.decoded_gap = true;
+                    run.end = range.end;
+                }
+                _ => {
+                    if let Some(run) = run.replace(range.clone()) {
+                        self.decode(run)?;
+                    }
+                }
             }
-            self.decode(range.clone())?;
             self.mask.append_n(range.end - range.start, true);
-            previous_end = Some(range.end);
+        }
+        if let Some(run) = run {
+            self.decode(run)?;
         }
         Ok(())
     }
@@ -2263,5 +2273,96 @@ mod tests {
         );
 
         assert_eq!(prepared.row_selection_policy(), &RowSelectionPolicy::Mask);
+    }
+
+    /// An [`ArrayReader`] that records its `read_records` and `skip_records`
+    /// calls.
+    struct CallLog {
+        calls: Arc<std::sync::Mutex<Vec<(&'static str, usize)>>>,
+        data_type: ArrowType,
+    }
+
+    impl ArrayReader for CallLog {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn get_data_type(&self) -> &ArrowType {
+            &self.data_type
+        }
+        fn read_records(&mut self, batch_size: usize) -> crate::errors::Result<usize> {
+            self.calls.lock().unwrap().push(("read", batch_size));
+            Ok(batch_size)
+        }
+        fn consume_batch(&mut self) -> crate::errors::Result<arrow_array::ArrayRef> {
+            unimplemented!()
+        }
+        fn skip_records(&mut self, num_records: usize) -> crate::errors::Result<usize> {
+            self.calls.lock().unwrap().push(("skip", num_records));
+            Ok(num_records)
+        }
+        fn get_def_levels(&self) -> Option<&[i16]> {
+            None
+        }
+        fn get_rep_levels(&self) -> Option<&[i16]> {
+            None
+        }
+    }
+
+    /// The calls of [`StepReader::read_rows`] and its mask, for `gaps`.
+    fn read_rows_calls(gaps: Gaps) -> (Vec<(&'static str, usize)>, Vec<bool>) {
+        let calls = Arc::default();
+        let mut reader = StepReader {
+            reader: Box::new(CallLog {
+                calls: Arc::clone(&calls),
+                data_type: ArrowType::Int32,
+            }),
+            position: 0,
+            mask: BooleanBufferBuilder::new(0),
+            decoded_gap: false,
+        };
+        reader
+            .read_rows(&[0..2, 3..5, 6..7, 20..22], &gaps)
+            .unwrap();
+        let mask = reader.mask.finish().iter().collect();
+        let calls = calls.lock().unwrap().clone();
+        (calls, mask)
+    }
+
+    #[test]
+    fn read_rows_decodes_a_run_of_decoded_gaps_with_one_call() {
+        let (calls, mask) = read_rows_calls(Gaps::Decode(None));
+        assert_eq!(calls, [("read", 22)]);
+        let mut expected = vec![true, true, false, true, true, false, true];
+        expected.extend([false; 13]);
+        expected.extend([true, true]);
+        assert_eq!(mask, expected);
+
+        // Rows 10..20 are not loaded, so the reader skips the gap 7..20
+        let loaded = LoadedRowRanges::from_selection(RowSelection::from(vec![
+            RowSelector::select(10),
+            RowSelector::skip(10),
+            RowSelector::select(10),
+        ]));
+        let (calls, mask) = read_rows_calls(Gaps::Decode(Some(loaded)));
+        assert_eq!(calls, [("read", 7), ("skip", 13), ("read", 2)]);
+        assert_eq!(
+            mask,
+            [true, true, false, true, true, false, true, true, true]
+        );
+
+        let (calls, mask) = read_rows_calls(Gaps::Skip);
+        assert_eq!(
+            calls,
+            [
+                ("read", 2),
+                ("skip", 1),
+                ("read", 2),
+                ("skip", 1),
+                ("read", 1),
+                ("skip", 13),
+                ("read", 2)
+            ]
+        );
+        assert_eq!(mask, [true; 7]);
     }
 }
