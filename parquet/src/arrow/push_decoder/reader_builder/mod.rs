@@ -24,14 +24,14 @@ use crate::arrow::schema::ParquetField;
 use crate::errors::ParquetError;
 use crate::file::metadata::page_index::RowGroupPageIndex;
 use crate::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
-use crate::util::push_buffers::PushBuffers;
+use crate::util::push_buffers::{PushBuffers, SharedPushBuffers};
 use bytes::Bytes;
 use data::DataRequest;
 use filter::AdvanceResult;
 use filter::FilterInfo;
 pub(crate) use stages::{Stage, StageSchedule};
 use std::ops::Range;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// The current row group being read, its read plan, and its offset/limit budget.
 #[derive(Debug)]
@@ -188,7 +188,7 @@ pub(crate) struct RowGroupReaderBuilder {
     state: Option<RowGroupDecoderState>,
 
     /// The underlying data store
-    buffers: PushBuffers,
+    buffers: SharedPushBuffers,
 
     /// What each decoding stage fetches. Kept here because the filter is
     /// moved out of the builder while a row group is decoded.
@@ -256,7 +256,7 @@ impl RowGroupReaderBuilder {
             max_predicate_cache_size,
             row_selection_policy,
             state: Some(RowGroupDecoderState::Finished),
-            buffers,
+            buffers: Arc::new(Mutex::new(buffers)),
             stages: Arc::new(stages),
         }
     }
@@ -281,6 +281,7 @@ impl RowGroupReaderBuilder {
             // Recomputed from `filter` when the builder is rebuilt.
             stages: _,
         } = self;
+        let buffers = std::mem::take(&mut *buffers.lock().unwrap());
         RowGroupReaderBuilderParts {
             batch_size,
             projection,
@@ -294,12 +295,16 @@ impl RowGroupReaderBuilder {
     }
 
     /// Push new data buffers that can be used to satisfy pending requests
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "the method changes the shared buffers"
+    )]
     pub fn push_data(
         &mut self,
         ranges: Vec<Range<u64>>,
         buffers: Vec<Bytes>,
     ) -> Result<(), ParquetError> {
-        self.buffers.push_ranges(ranges, buffers)
+        self.buffers.lock().unwrap().push_ranges(ranges, buffers)
     }
 
     /// True iff the inner state is `Finished`. This is the only state in
@@ -312,12 +317,16 @@ impl RowGroupReaderBuilder {
 
     /// Returns the total number of buffered bytes available
     pub fn buffered_bytes(&self) -> u64 {
-        self.buffers.buffered_bytes()
+        self.buffers.lock().unwrap().buffered_bytes()
     }
 
     /// Clear any staged ranges currently buffered for future decode work.
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "the method changes the shared buffers"
+    )]
     pub fn clear_all_ranges(&mut self) {
-        self.buffers.clear_all_ranges();
+        self.buffers.lock().unwrap().clear_all_ranges();
     }
 
     /// take the current state, leaving None in its place.
@@ -523,7 +532,7 @@ impl RowGroupReaderBuilder {
                 mut filter_info,
             } => {
                 // figure out what ranges we still need
-                let needed_ranges = data_request.needed_ranges(&self.buffers);
+                let needed_ranges = data_request.needed_ranges(&self.buffers.lock().unwrap());
                 if !needed_ranges.is_empty() {
                     // still need data
                     return Ok(NextState::result(
@@ -551,7 +560,7 @@ impl RowGroupReaderBuilder {
                     row_count,
                     &self.metadata,
                     predicate.projection(),
-                    &mut self.buffers,
+                    &mut self.buffers.lock().unwrap(),
                 )?;
 
                 let cache_options = filter_info.cache_builder().producer();
@@ -702,7 +711,7 @@ impl RowGroupReaderBuilder {
                 data_request,
                 cache_info,
             } => {
-                let needed_ranges = data_request.needed_ranges(&self.buffers);
+                let needed_ranges = data_request.needed_ranges(&self.buffers.lock().unwrap());
                 if !needed_ranges.is_empty() {
                     // still need data
                     return Ok(NextState::result(
@@ -728,7 +737,7 @@ impl RowGroupReaderBuilder {
                     row_count,
                     &self.metadata,
                     &self.projection,
-                    &mut self.buffers,
+                    &mut self.buffers.lock().unwrap(),
                 )?;
 
                 let plan = plan_builder.build();
@@ -776,6 +785,10 @@ impl RowGroupReaderBuilder {
     /// includes bytes that the caller pushed but the decoder did not request,
     /// for example the bytes between the requested ranges of a larger pushed
     /// buffer.
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "the method changes the shared buffers"
+    )]
     pub(crate) fn release_row_group(&mut self, row_group_idx: usize) {
         let ranges: Vec<Range<u64>> = self
             .metadata
@@ -784,14 +797,18 @@ impl RowGroupReaderBuilder {
             .iter()
             .map(column_chunk_range)
             .collect();
-        self.buffers.release_ranges(&ranges);
+        self.buffers.lock().unwrap().release_ranges(&ranges);
     }
 
     /// Remove the buffered bytes outside the read column chunks of
     /// `row_groups`. A column chunk is read if the output or a predicate
     /// reads its column. Indexes that are not in the file are ignored.
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "the method changes the shared buffers"
+    )]
     pub(crate) fn release_unread_bytes(&mut self, row_groups: impl IntoIterator<Item = usize>) {
-        if self.buffers.buffered_bytes() == 0 {
+        if self.buffers.lock().unwrap().buffered_bytes() == 0 {
             return;
         }
         let mut read_columns = self.projection.clone();
@@ -814,7 +831,7 @@ impl RowGroupReaderBuilder {
                     .map(|(_, column)| column_chunk_range(column)),
             );
         }
-        self.buffers.retain_ranges(&keep);
+        self.buffers.lock().unwrap().retain_ranges(&keep);
     }
 
     /// A [`ScanPlanBuilder`] that plans the same ranges as this builder, for

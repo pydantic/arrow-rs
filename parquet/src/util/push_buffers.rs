@@ -10,6 +10,9 @@ use std::collections::VecDeque;
 use std::fmt::Display;
 use std::ops::Range;
 
+/// [`PushBuffers`] behind a lock that several owners can share.
+pub(crate) type SharedPushBuffers = std::sync::Arc<std::sync::Mutex<PushBuffers>>;
+
 /// Holds multiple non-contiguous, caller-provided buffers of file data.
 ///
 /// This is the in-memory buffer used by the push-based Parquet decoders
