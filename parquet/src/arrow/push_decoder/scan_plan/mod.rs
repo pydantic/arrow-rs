@@ -47,10 +47,14 @@ pub struct PlannedRange {
     /// One past the last planned row that this range serves.
     #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) last_row: u64,
+    /// The decoding stage that reads this range.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) stage: ScanStage,
 }
 
 /// Compares the public fields only. `first_row` and `last_row` count from
 /// the start of a plan, so they differ between two plans of the same decoder.
+/// `stage` follows from the column and the decoder.
 impl PartialEq for PlannedRange {
     fn eq(&self, other: &Self) -> bool {
         let Self {
@@ -60,6 +64,7 @@ impl PartialEq for PlannedRange {
             kind,
             first_row: _,
             last_row: _,
+            stage: _,
         } = self;
         *range == other.range
             && *row_group == other.row_group
@@ -134,8 +139,7 @@ pub(crate) use super::reader_builder::Stage as ScanStage;
 ///   on pushed data.
 /// * Without a row selection, the state of the plan does not grow with the
 ///   number of pages. With a row selection, the plan keeps the indexes of
-///   the selected pages of each column chunk in the current decoding stage
-///   of the current row group.
+///   the selected pages of each read column chunk of the current row group.
 /// * If the decoder will return an error for a row group, the plan ends
 ///   before that row group. An example is a row selection with more rows
 ///   than the row group.
@@ -384,39 +388,35 @@ impl Planner {
 
         let num_columns = row_group.columns().len();
         let mut planned_columns = vec![false; num_columns];
-        let mut stage_plans = vec![];
+        // `columns_to_fetch` filters, so it gives no size hint. Reserve for
+        // every column to avoid growing the vector one column at a time.
+        let mut cursors = Vec::with_capacity(num_columns);
         for (stage, fetch) in stages.stages() {
             // The decoder reuses a column that an earlier stage read.
-            // `columns_to_fetch` filters, so it gives no size hint. Reserve
-            // for every column to avoid growing the vector one column at a time.
-            let mut columns = Vec::with_capacity(num_columns);
-            columns.extend(columns_to_fetch(fetch.projection, num_columns, |idx| {
-                planned_columns[idx]
-            }));
-            // The plan keeps `columns` until the end of the row group. Release
-            // the capacity that a narrow projection does not use.
-            columns.shrink_to_fit();
-            for &column_idx in &columns {
+            let columns =
+                columns_to_fetch(fetch.projection, num_columns, |idx| planned_columns[idx]);
+            let stage_start = cursors.len();
+            cursors.extend(columns.map(|column_idx| (column_idx, stage)));
+            for &(column_idx, _) in &cursors[stage_start..] {
                 planned_columns[column_idx] = true;
             }
-            stage_plans.push(StagePlan { stage, columns });
         }
+        // The plan keeps `cursors` until the end of the row group. Release
+        // the capacity that a narrow projection does not use.
+        cursors.shrink_to_fit();
 
-        self.current = Some(RowGroupRanges {
-            row_group: RowGroupContext {
-                row_group_idx,
-                row_count,
-                first_row,
-                rows,
-                selection,
-                expanded_selection,
-                stages: Arc::clone(&self.columns.stages),
-                metadata: Arc::clone(metadata),
-                page_index,
-            },
-            stages: stage_plans.into_iter(),
-            stage: None,
-        });
+        let row_group = RowGroupContext {
+            row_group_idx,
+            row_count,
+            first_row,
+            rows,
+            selection,
+            expanded_selection,
+            stages: Arc::clone(&self.columns.stages),
+            metadata: Arc::clone(metadata),
+            page_index,
+        };
+        self.current = Some(RowGroupRanges::new(row_group, cursors));
         Ok(true)
     }
 }
@@ -454,28 +454,30 @@ impl Planner {
 /// Once [`ScanPlan::next`] returns `None`, it always returns `None`.
 impl FusedIterator for ScanPlan {}
 
-/// The columns that one decoding stage of a row group reads first.
-#[derive(Debug, Clone)]
-struct StagePlan {
-    stage: ScanStage,
-    /// Leaf column indexes, in file order.
-    columns: Vec<usize>,
-}
-
 /// The planned ranges of one row group, in decode order.
 ///
-/// Each stage is a merge of one cursor per column chunk. A cursor
+/// The ranges are a merge of one cursor per read column chunk. A cursor
 /// returns the ranges of its column chunk in file order, and their first
 /// rows do not decrease. A heap picks the cursor whose next range has the
-/// smallest [`RangeOrder`], so the ranges of a stage are ordered by first
-/// row without collecting and sorting all of them.
+/// smallest [`RangeKey`], so the ranges are in decode order without
+/// collecting and sorting all of them.
+///
+/// A cursor is one heap entry: the sort key of its next range, the cursor
+/// position and the position of that range. The other parts of the range
+/// are computed again when the entry is popped. Thus a cursor stores no
+/// state other than its heap entry, unless the selection removes pages.
 #[derive(Debug, Clone)]
 struct RowGroupRanges {
     row_group: RowGroupContext,
-    /// Stages not yet started.
-    stages: std::vec::IntoIter<StagePlan>,
-    /// The stage being merged.
-    stage: Option<StageRanges>,
+    /// The leaf column index and the reading stage of each cursor. A
+    /// [`HeapEntry`] refers to a cursor by its position in this list.
+    cursors: Vec<(usize, ScanStage)>,
+    /// For each cursor, the indexes of the data pages that the decoder
+    /// reads, if the selection removes pages. `None` if no cursor has such
+    /// a list.
+    selected: Option<Vec<Option<Vec<usize>>>>,
+    /// The next range of each cursor that has one, smallest first.
+    heap: BinaryHeap<Reverse<HeapEntry>>,
 }
 
 /// What the ranges of one row group are computed from.
@@ -499,26 +501,6 @@ struct RowGroupContext {
     page_index: Option<Arc<dyn PageIndexProvider>>,
 }
 
-/// The merge state of one stage.
-///
-/// A cursor of a column chunk is one heap entry: the sort key of its next
-/// range, the column and the position of that range. The other parts of the
-/// range are computed again when the entry is popped. Thus a stage stores
-/// no per-column state other than its heap entry, unless the selection
-/// removes pages.
-#[derive(Debug, Clone)]
-struct StageRanges {
-    /// Leaf column indexes, in file order. A [`HeapEntry`] refers to a
-    /// column by its position in this list.
-    columns: Vec<usize>,
-    /// For each column in `columns`, the indexes of the data pages that the
-    /// decoder reads, if the selection removes pages. `None` if no column of
-    /// the stage has such a list.
-    selected: Option<Vec<Option<Vec<usize>>>>,
-    /// The next range of each cursor that has one, smallest first.
-    heap: BinaryHeap<Reverse<HeapEntry>>,
-}
-
 /// How the heap orders the next ranges of different column chunks: by first
 /// row, then more rows first (a dictionary page), then by file offset. The
 /// ranges of one column chunk keep file order, also a page with no planned
@@ -527,11 +509,16 @@ struct StageRanges {
 /// The key is `(first row, Reverse(last row), range start)`.
 type RangeOrder = (u64, Reverse<u64>, u64);
 
+/// The decode order of a range: `(stage, order)`. The decoder reads the
+/// stages of a row group in order, so all ranges of a stage come before the
+/// next stage.
+type RangeKey = (ScanStage, RangeOrder);
+
 /// A heap entry: the sort key of the next range of a cursor, the position
-/// of the column in [`StageRanges::columns`], and the [`HeadPosition`] of
-/// that range. The column position breaks ties, so ranges with equal keys
+/// of the cursor in [`RowGroupRanges::cursors`], and the [`HeadPosition`] of
+/// that range. The cursor position breaks ties, so ranges with equal keys
 /// stay in file order of their columns.
-type HeapEntry = (RangeOrder, u32, HeadPosition);
+type HeapEntry = (RangeKey, u32, HeadPosition);
 
 /// Which range of a column chunk is next: [`CHUNK`], [`DICTIONARY`], or the
 /// position of a data page in the pages that the decoder reads.
@@ -543,7 +530,7 @@ const CHUNK: HeadPosition = u32::MAX;
 /// The next range is the dictionary page.
 const DICTIONARY: HeadPosition = u32::MAX - 1;
 
-/// Converts a column or page position to a heap entry field.
+/// Converts a cursor or page position to a heap entry field.
 fn position(position: usize) -> u32 {
     u32::try_from(position).expect("fewer than u32::MAX - 1 columns and pages")
 }
@@ -574,8 +561,28 @@ impl PageSet<'_> {
     }
 }
 
-impl StageRanges {
-    /// The data pages that the decoder reads of the column at `slot`, whose
+impl RowGroupRanges {
+    fn new(row_group: RowGroupContext, cursors: Vec<(usize, ScanStage)>) -> Self {
+        let mut selected = None;
+        let mut heap = Vec::with_capacity(cursors.len());
+        for (slot, &(column_idx, stage)) in cursors.iter().enumerate() {
+            let (head, pages) = row_group.first_range(column_idx, stage);
+            if let Some(pages) = pages {
+                selected.get_or_insert_with(|| vec![None; cursors.len()])[slot] = Some(pages);
+            }
+            if let Some((order, head)) = head {
+                heap.push(Reverse(((stage, order), position(slot), head)));
+            }
+        }
+        Self {
+            row_group,
+            cursors,
+            selected,
+            heap: BinaryHeap::from(heap),
+        }
+    }
+
+    /// The data pages that the decoder reads of the cursor at `slot`, whose
     /// page locations are `locations`.
     fn pages(&self, slot: usize, locations: &[PageLocation]) -> PageSet<'_> {
         match self
@@ -587,63 +594,40 @@ impl StageRanges {
             None => PageSet::All(locations.len()),
         }
     }
-}
 
-impl RowGroupRanges {
     fn next(&mut self) -> Option<PlannedRange> {
-        loop {
-            if let Some(stage) = self.stage.as_mut()
-                && let Some(Reverse(((first_row, Reverse(last_row), start), slot, head))) =
-                    stage.heap.pop()
-            {
-                let row_group = &self.row_group;
-                let column_idx = stage.columns[slot as usize];
-                let (end, kind) = if head == CHUNK {
-                    (row_group.chunk(column_idx).end, PageKind::ColumnChunk)
-                } else {
-                    let locations = row_group
-                        .locations(column_idx)
-                        .expect("pages have locations");
-                    let pages = stage.pages(slot as usize, locations);
-                    let (end, kind, next) = if head == DICTIONARY {
-                        (locations[0].offset as u64, PageKind::Dictionary, 0)
-                    } else {
-                        let page = page_range(&locations[pages.page(head as usize)]);
-                        (page.end, PageKind::Data, head as usize + 1)
-                    };
-                    if let Some(order) = row_group.data_page(locations, pages, next) {
-                        stage.heap.push(Reverse((order, slot, position(next))));
-                    }
-                    (end, kind)
-                };
-                return Some(PlannedRange {
-                    range: start..end,
-                    row_group: row_group.row_group_idx,
-                    column: column_idx,
-                    kind,
-                    first_row,
-                    last_row,
-                });
+        let Reverse(((stage, (first_row, Reverse(last_row), start)), slot, head)) =
+            self.heap.pop()?;
+        let row_group = &self.row_group;
+        let column_idx = self.cursors[slot as usize].0;
+        let (end, kind) = if head == CHUNK {
+            (row_group.chunk(column_idx).end, PageKind::ColumnChunk)
+        } else {
+            let locations = row_group
+                .locations(column_idx)
+                .expect("pages have locations");
+            let pages = self.pages(slot as usize, locations);
+            let (end, kind, next) = if head == DICTIONARY {
+                (locations[0].offset as u64, PageKind::Dictionary, 0)
+            } else {
+                let page = page_range(&locations[pages.page(head as usize)]);
+                (page.end, PageKind::Data, head as usize + 1)
+            };
+            if let Some(order) = row_group.data_page(locations, pages, next) {
+                self.heap
+                    .push(Reverse(((stage, order), slot, position(next))));
             }
-            let plan = self.stages.next()?;
-            let mut selected = None;
-            let mut heap = Vec::with_capacity(plan.columns.len());
-            for (slot, &column_idx) in plan.columns.iter().enumerate() {
-                let (head, pages) = self.row_group.first_range(column_idx, plan.stage);
-                if let Some(pages) = pages {
-                    selected.get_or_insert_with(|| vec![None; plan.columns.len()])[slot] =
-                        Some(pages);
-                }
-                if let Some((order, head)) = head {
-                    heap.push(Reverse((order, position(slot), head)));
-                }
-            }
-            self.stage = Some(StageRanges {
-                columns: plan.columns,
-                selected,
-                heap: BinaryHeap::from(heap),
-            });
-        }
+            (end, kind)
+        };
+        Some(PlannedRange {
+            range: start..end,
+            row_group: self.row_group.row_group_idx,
+            column: column_idx,
+            kind,
+            first_row,
+            last_row,
+            stage,
+        })
     }
 }
 
