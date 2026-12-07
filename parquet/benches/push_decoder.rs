@@ -10,21 +10,23 @@
 //! The `scan_plan` group measures `ParquetPushDecoder::scan_plan` for wide
 //! schemas with a page index.
 //!
-//! The `decode` and `decode_8192` groups decode a file with `try_decode`.
+//! The `decode`, `decode_8192` and `decode_8192_filter50` groups decode a file
+//! with `try_decode`.
 
 use std::hint::black_box;
 use std::ops::Range;
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use arrow_array::{Float32Array, RecordBatch, StringArray};
+use arrow::datatypes::{DataType, Field, Float32Type, Schema, SchemaRef};
+use arrow_array::cast::AsArray;
+use arrow_array::{BooleanArray, Float32Array, RecordBatch, StringArray};
 use bytes::Bytes;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use parquet::DecodeResult;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{
-    ArrowReaderMetadata, ArrowReaderOptions, RowSelection, RowSelector,
+    ArrowPredicateFn, ArrowReaderMetadata, ArrowReaderOptions, RowFilter, RowSelection, RowSelector,
 };
 use parquet::arrow::push_decoder::ParquetPushDecoderBuilder;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataPushDecoder};
@@ -360,9 +362,35 @@ fn bench_decode(c: &mut Criterion) {
     group.finish();
 }
 
+/// Write a file with one `f32` column and one string column of 1,000,000 rows
+/// in one row group, with the default writer properties. The string column
+/// has `distinct` distinct values.
+fn make_two_column_file(distinct: usize) -> Bytes {
+    let num_rows = 1_000_000usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("f", DataType::Float32, false),
+        Field::new("s", DataType::Utf8, false),
+    ]));
+    // Spread the values, so that the columns are not sorted.
+    let shuffle = |row: usize| row.wrapping_mul(2_654_435_761) % num_rows;
+    let floats = Float32Array::from_iter_values((0..num_rows).map(|row| shuffle(row) as f32));
+    let strings_array = StringArray::from_iter_values(
+        (0..num_rows).map(|row| format!("customer-{:012}", shuffle(row) % distinct)),
+    );
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(floats), Arc::new(strings_array)],
+    )
+    .unwrap();
+    let mut buf = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    Bytes::from(buf)
+}
+
 /// Decode a file with one `f32` column and one string column in batches of
-/// 8,192 rows. The file has 1,000,000 rows in one row group and uses the
-/// default writer properties.
+/// 8,192 rows. See [`make_two_column_file`].
 ///
 /// `low_cardinality` has 1,000 distinct strings, so the writer uses dictionary
 /// pages. `unique` has 1,000,000 distinct strings.
@@ -370,30 +398,8 @@ fn bench_decode_large_batches(c: &mut Criterion) {
     let mut group = c.benchmark_group("push_decoder/decode_8192");
     group.sample_size(20);
 
-    let num_rows = 1_000_000usize;
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("f", DataType::Float32, false),
-        Field::new("s", DataType::Utf8, false),
-    ]));
-
-    for (strings, distinct) in [("low_cardinality", 1_000), ("unique", num_rows)] {
-        // Spread the values, so that the columns are not sorted.
-        let shuffle = |row: usize| row.wrapping_mul(2_654_435_761) % num_rows;
-        let floats = Float32Array::from_iter_values((0..num_rows).map(|row| shuffle(row) as f32));
-        let strings_array = StringArray::from_iter_values(
-            (0..num_rows).map(|row| format!("customer-{:012}", shuffle(row) % distinct)),
-        );
-        let batch = RecordBatch::try_new(
-            schema.clone(),
-            vec![Arc::new(floats), Arc::new(strings_array)],
-        )
-        .unwrap();
-        let mut buf = Vec::new();
-        let mut writer = ArrowWriter::try_new(&mut buf, schema.clone(), None).unwrap();
-        writer.write(&batch).unwrap();
-        writer.close().unwrap();
-        let file_data = Bytes::from(buf);
-
+    for (strings, distinct) in [("low_cardinality", 1_000), ("unique", 1_000_000)] {
+        let file_data = make_two_column_file(distinct);
         let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required);
         let metadata = ArrowReaderMetadata::load(&file_data, options).unwrap();
 
@@ -409,6 +415,39 @@ fn bench_decode_large_batches(c: &mut Criterion) {
     group.finish();
 }
 
+/// Decode the `low_cardinality` file of [`bench_decode_large_batches`] with a
+/// [`RowFilter`] on the `f32` column that passes about half of the rows at
+/// random. The passed rows form about 4,000 runs in each batch of 8,192 rows.
+fn bench_decode_large_batches_filtered(c: &mut Criterion) {
+    let mut group = c.benchmark_group("push_decoder/decode_8192_filter50");
+    group.sample_size(20);
+
+    let file_data = make_two_column_file(1_000);
+    let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required);
+    let metadata = ArrowReaderMetadata::load(&file_data, options).unwrap();
+
+    group.bench_function(BenchmarkId::new("row_group", "low_cardinality"), |b| {
+        b.iter(|| {
+            let predicate = ArrowPredicateFn::new(
+                ProjectionMask::leaves(metadata.parquet_schema(), [0]),
+                |batch: RecordBatch| {
+                    let values = batch.column(0).as_primitive::<Float32Type>();
+                    // A multiplicative hash spreads the passed rows at random.
+                    Ok(BooleanArray::from_iter(values.values().iter().map(|v| {
+                        Some((*v as u32).wrapping_mul(0x9E37_79B1) >> 31 == 0)
+                    })))
+                },
+            );
+            let builder = ParquetPushDecoderBuilder::new_with_metadata(metadata.clone())
+                .with_batch_size(8192)
+                .with_row_filter(RowFilter::new(vec![Box::new(predicate)]));
+            black_box(decode_file(builder, &file_data))
+        })
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_1buf,
@@ -416,6 +455,7 @@ criterion_group!(
     bench_prefetch,
     bench_scan_plan,
     bench_decode,
-    bench_decode_large_batches
+    bench_decode_large_batches,
+    bench_decode_large_batches_filtered
 );
 criterion_main!(benches);
